@@ -12,11 +12,12 @@
 // Offline by construction: every transport here is a fake, the credential is a synthetic string,
 // and no request leaves the machine.
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const KNOWN_GLOBAL_HOST = '/Users/example/.local/lib/node_modules/@earendil-works/pi-coding-agent';
+const KNOWN_GLOBAL_HOST = join(homedir(), '.local/lib/node_modules/@earendil-works/pi-coding-agent');
 const SYNTHETIC_KEY = 'synthetic-not-a-real-key';
 const REQUIRED_APIS = ['openai-codex-responses', 'openai-completions', 'anthropic-messages'];
 
