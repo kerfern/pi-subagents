@@ -445,6 +445,33 @@ describe("child-safe nested Agent tools", () => {
     expect(record.resultConsumed).toBe(true);
   });
 
+  it("waits for a stopped owned child's pending run to settle before reading its result", async () => {
+    const [, getResult] = tools();
+    let settleRun!: () => void;
+    const record: Record<string, unknown> = {
+      id: "stopped-pending-child",
+      status: "stopped",
+      parentAgentId: "parent-1",
+      promise: new Promise<void>(resolve => { settleRun = resolve; }),
+    };
+    records.set("stopped-pending-child", record);
+
+    let done = false;
+    const outcome = execute(getResult, { agent_id: "stopped-pending-child", wait: true }).then(result => {
+      done = true;
+      return result;
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(done).toBe(false);
+
+    record.settled = true;
+    record.result = "STOPPED_FINAL";
+    settleRun();
+    const result = await outcome;
+    expect(result.content[0].text).toContain("STOPPED_FINAL");
+    expect(record.resultConsumed).toBe(true);
+  });
+
   it("aborts a nested result wait without aborting the owned child", async () => {
     const [, getResult] = tools();
     let settleChild: (() => void) | undefined;

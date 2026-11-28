@@ -1952,6 +1952,8 @@ export class AgentManager {
     // Re-entering an active or queued session would replace its abort controller
     // or run a second prompt against the same SDK session.
     if (record.status === "running" || record.status === "queued") return undefined;
+    // A stopped run whose promise has not settled still owns the session and its controller.
+    if (this.pendingRun(record).length > 0) return undefined;
 
     // Background resume: settle asynchronously and notify on completion exactly
     // like a background spawn, returning immediately with the record still

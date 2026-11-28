@@ -961,6 +961,35 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
       return id;
     }
 
+    it("refuses a resume while a stopped run is still unwinding, and allows it once it settles", async () => {
+      const id = await spawnSettled();
+      await manager.awaitStartup(id);
+      vi.mocked(resumeAgent).mockClear();
+
+      let release!: () => void;
+      const unwound = new Promise<void>(resolve => { release = resolve; });
+      vi.mocked(resumeAgent).mockImplementationOnce(async () => {
+        await unwound;
+        return { text: "late", aborted: false, steered: false } as any;
+      });
+      const first = await manager.resume(id, "first", undefined, { isBackground: true });
+      expect(first?.status).toBe("running");
+      const firstRun = manager.getRecord(id)!.promise!;
+      manager.abort(id);
+      expect(manager.getRecord(id)?.status).toBe("stopped");
+
+      // The aborted run has not unwound: a second resume must be refused without touching the session.
+      expect(await manager.resume(id, "second")).toBeUndefined();
+      expect(resumeAgent).toHaveBeenCalledTimes(1);
+
+      release();
+      await firstRun;
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "third", aborted: false, steered: false } as any);
+      const after = await manager.resume(id, "third");
+      expect(after).toBeDefined();
+      expect(resumeAgent).toHaveBeenCalledTimes(2);
+    });
+
     it("hands the record's type, the explicit limit and the turn counter to the runner", async () => {
       const id = await spawnSettled();
       vi.mocked(resumeAgent).mockResolvedValue({ text: "second", aborted: false, steered: false });
