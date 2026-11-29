@@ -10,6 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
+import { announceChildLifecycle } from "../src/lifecycle-events.js";
 
 vi.mock("../src/agent-runner.js", () => ({
   runAgent: vi.fn(),
@@ -105,6 +106,67 @@ describe("AgentManager — record GC", () => {
     // After dispose() the runner is invalidated and every ctx getter throws, so an
     // emit that landed afterwards would be worse than none.
     expect(emit.mock.invocationCallOrder[0]).toBeLessThan(dispose.mock.invocationCallOrder[0]);
+  });
+
+  it("announces the disposed child so its permission registration is released", async () => {
+    const emit = vi.fn();
+    const pi = { events: { emit } } as any;
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "done",
+      session: { dispose: vi.fn() } as any,
+      aborted: false,
+      steered: false,
+    } as any);
+    manager = new AgentManager();
+    const id = manager.spawn(pi, mockCtx, "X", "bye", { description: "bye", isBackground: true });
+    const record = manager.getRecord(id)!;
+    await record.promise;
+    record.session = {
+      dispose: vi.fn(),
+      sessionManager: { getSessionId: () => "child-9" },
+    } as any;
+    record.completedAt = Date.now() - (TEN_MINUTES + 30_000);
+    // The record only releases an announcement the run already made: releasing an
+    // id nobody announced must stay a no-op, so establish the owner first.
+    record.lifecycleRelease = announceChildLifecycle(pi.events, { sessionId: "child-9" });
+
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    expect(emit).toHaveBeenCalledWith("subagents:child:disposed", { sessionId: "child-9" });
+  });
+
+  it("keeps the announcement when a reopened run still holds the same session id", async () => {
+    const emit = vi.fn();
+    const pi = { events: { emit } } as any;
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "done",
+      session: { dispose: vi.fn() } as any,
+      aborted: false,
+      steered: false,
+    } as any);
+    manager = new AgentManager();
+    const older = manager.getRecord(manager.spawn(pi, mockCtx, "X", "first", { description: "first", isBackground: true }))!;
+    await older.promise;
+    const live = manager.getRecord(manager.spawn(pi, mockCtx, "X", "second", { description: "second", isBackground: true }))!;
+    await live.promise;
+    // A reopened `@mention` run reuses the child session id; both records now
+    // point at the same announced session.
+    const shared = {
+      dispose: vi.fn(),
+      sessionManager: { getSessionId: () => "child-shared" },
+    } as any;
+    older.session = shared;
+    live.session = shared;
+    older.completedAt = Date.now() - (TEN_MINUTES + 30_000);
+    live.completedAt = Date.now();
+    // Two owners of one id: the run that announced first and the reopened run.
+    older.lifecycleRelease = announceChildLifecycle(pi.events, { sessionId: "child-shared" });
+    live.lifecycleRelease = announceChildLifecycle(pi.events, { sessionId: "child-shared" });
+
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    expect(manager.getRecord(older.id)).toBeUndefined();
+    expect(emit).not.toHaveBeenCalledWith("subagents:child:disposed", { sessionId: "child-shared" });
   });
 
   it("never evicts a running agent, however old its timestamp looks", async () => {

@@ -194,7 +194,7 @@ Sharp edges to watch during acceptance, because the tests cannot see them:
 
 ## 6. If a defect is found
 
-1. **Do not "fix it by relaxing the contract".** The bridge denies by design; a surprising approval is a bug in the denial path, and the fix must keep every denial reason in force. Do not shorten a deadline, widen the allowed UI members, auto-approve, or re-enable a child-owned root context.
+1. **Do not "fix it by relaxing the contract".** Run acceptance without `--auto-approve`: the bridge denies by default, and a surprising approval is a bug in the denial path. The fix must keep every denial reason in force. Do not shorten a deadline, widen the allowed UI members, add an auto-approval path, or re-enable a child-owned root context. (With `--auto-approve`, the root's flag intentionally answers queued requests; see README.)
 2. Capture, before changing anything: the exact steps, the root dialog's title and message, the child's observed answer, the child's id/name, and the Pi/SDK versions.
 3. Write a **failing regression test first**, in the style of `test/child-confirmation.test.ts` (a fake root `ExtensionUIContext` with a `confirm` spy). The regression must fail without the fix and pass with it.
 4. Fix in the smallest layer that owns the defect: `src/child-confirmation.ts` for bridge semantics, `src/agent-runner.ts` for binding/lease lifecycle, `src/agent-manager.ts` for per-child binding ownership, `src/index.ts` for root resolution/invalidation.

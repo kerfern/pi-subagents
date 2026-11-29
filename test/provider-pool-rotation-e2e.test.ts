@@ -68,6 +68,17 @@ describe("provider pool rotation on a real child 401", () => {
       if (id !== undefined) completedId = id;
     });
 
+    // The discarded seat's session must be released before the next attempt: a
+    // provider retry that leaves it attached leaks its handlers and its
+    // permission registration for the life of the process.
+    const lifecycle: string[] = [];
+    bus.on("subagents:child:session-created", (data) => {
+      lifecycle.push(`created:${(data as { sessionId?: string }).sessionId}`);
+    });
+    bus.on("subagents:child:disposed", (data) => {
+      lifecycle.push(`disposed:${(data as { sessionId?: string }).sessionId}`);
+    });
+
     let childCalls = 0;
     run = await runPrintMode({
       eventBus: bus,
@@ -109,5 +120,14 @@ describe("provider pool rotation on a real child 401", () => {
       ["github-copilot-2/claude-haiku-5.5", "pool", "success"],
     ]);
     expect(record?.providerRoute?.servedModelKey).toBe("github-copilot-2/claude-haiku-5.5");
+
+    // Two sessions, and the first is disposed strictly before the second is announced.
+    const created = lifecycle.filter(entry => entry.startsWith("created:"));
+    expect(created).toHaveLength(2);
+    const firstSession = created[0]!.slice("created:".length);
+    const secondCreated = lifecycle.indexOf(created[1]!);
+    const firstDisposed = lifecycle.indexOf(`disposed:${firstSession}`);
+    expect(firstDisposed).toBeGreaterThan(-1);
+    expect(firstDisposed).toBeLessThan(secondCreated);
   });
 });

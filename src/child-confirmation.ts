@@ -1,6 +1,7 @@
 import type { ExtensionContext, ExtensionUIContext, ExtensionUIDialogOptions } from "@earendil-works/pi-coding-agent";
 
 const MAX_CONFIRMATION_MS = 60_000;
+const MAX_NOTIFY_TITLE_CHARS = 120;
 
 type RootContext = Pick<ExtensionContext, "hasUI" | "ui">;
 type RootUi = ExtensionUIContext;
@@ -54,6 +55,7 @@ export class ChildConfirmationBridge {
   private epoch = 0;
   private disposed = false;
   private draining = false;
+  private autoApprove = false;
   private activeRequest?: ConfirmationRequest;
   private readonly queue: ConfirmationRequest[] = [];
   private readonly requests = new Set<ConfirmationRequest>();
@@ -79,10 +81,16 @@ export class ChildConfirmationBridge {
     return binding;
   }
 
+  /** Root-owned operator choice: auto-answer live child confirmations as approved. */
+  setAutoApprove(enabled: boolean): void {
+    this.autoApprove = enabled;
+  }
+
   /** Invalidate all currently issued capabilities before switching roots. */
   invalidate(): void {
     if (this.disposed) return;
     this.epoch++;
+    this.autoApprove = false;
     for (const lease of [...this.leases]) this.closeLease(lease);
   }
 
@@ -91,6 +99,7 @@ export class ChildConfirmationBridge {
     if (this.disposed) return;
     this.disposed = true;
     this.epoch++;
+    this.autoApprove = false;
     for (const lease of [...this.leases]) this.closeLease(lease);
     for (const request of [...this.requests]) this.settle(request, false);
   }
@@ -282,6 +291,18 @@ export class ChildConfirmationBridge {
     request.resolve(mayApprove);
   }
 
+  private notifyAutoApproved(request: ConfirmationRequest): void {
+    const title = request.title.replace(/\s+/g, " ").trim().slice(0, MAX_NOTIFY_TITLE_CHARS);
+    try {
+      request.nativeUi.notify(
+        `[Child name=${request.binding.agentName}; id=${request.binding.agentId}] auto-approved: ${title}`,
+        "info",
+      );
+    } catch {
+      // A failed notification must not block the approval.
+    }
+  }
+
   private drainQueue(): void {
     if (this.draining || this.disposed) return;
     this.draining = true;
@@ -292,6 +313,12 @@ export class ChildConfirmationBridge {
           if (request.settled) continue;
           if (!this.requestIsLive(request)) {
             this.settle(request, false);
+            continue;
+          }
+
+          if (this.autoApprove) {
+            this.notifyAutoApproved(request);
+            this.settle(request, true);
             continue;
           }
 
