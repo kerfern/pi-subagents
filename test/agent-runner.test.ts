@@ -170,6 +170,8 @@ function createSession(finalText: string) {
   // (agent-session.js `defaultActiveToolNames`).
   let activeToolNames: string[] = ["read", "bash", "edit", "write"];
   const session = {
+    // A real child owns a SessionManager; the lifecycle broadcast needs its id.
+    sessionManager: { getSessionId: () => "child-session-1" },
     messages: [] as any[],
     subscribe: vi.fn((listener: (event: any) => void) => {
       listeners.push(listener);
@@ -239,6 +241,53 @@ beforeEach(() => {
   vi.mocked(createNestedSubagentTools).mockClear();
   loaderExtensionsRef.current = { extensions: [], errors: [], runtime: {} };
   lastSession = undefined;
+});
+
+describe("child lifecycle announcement", () => {
+  it("announces the child before bindExtensions and bounds it only after a successful bind", async () => {
+    const { session } = createSession("ok");
+    createAgentSession.mockResolvedValue({ session });
+    const emit = vi.fn();
+    const parentCtx = {
+      ...ctx,
+      sessionManager: { ...ctx.sessionManager, getSessionId: () => "parent-session-1" },
+    };
+
+    const result = await runAgent(parentCtx, "Explore", "go", { pi: { events: { emit } } as any });
+
+    expect(emit.mock.calls.map(call => call[0])).toEqual([
+      "subagents:child:session-created",
+      "subagents:child:bound",
+    ]);
+    expect(emit.mock.calls[0][1]).toEqual({
+      sessionId: "child-session-1",
+      parentSessionId: "parent-session-1",
+    });
+    const bindOrder = session.bindExtensions.mock.invocationCallOrder[0]!;
+    expect(emit.mock.invocationCallOrder[0]!).toBeLessThan(bindOrder);
+    expect(emit.mock.invocationCallOrder[1]!).toBeGreaterThan(bindOrder);
+    // The record owns the announcement after a successful run; releasing here is
+    // what the manager's shutdown does, and keeps the refcount clean for the next test.
+    result.lifecycleRelease?.();
+  });
+
+  it("never announces a bound child when binding fails", async () => {
+    const { session } = createSession("ok");
+    session.bindExtensions.mockRejectedValueOnce(new Error("bind failed"));
+    createAgentSession.mockResolvedValue({ session });
+    const emit = vi.fn();
+
+    await expect(
+      runAgent({ ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "parent-session-1" } },
+        "Explore", "go", { pi: { events: { emit } } as any }),
+    ).rejects.toThrow("bind failed");
+
+    expect(emit.mock.calls.map(call => call[0])).toEqual([
+      "subagents:child:session-created",
+      "subagents:child:disposed",
+    ]);
+    expect(emit.mock.calls[1][1]).toEqual({ sessionId: "child-session-1" });
+  });
 });
 
 describe("agent-runner final output capture", () => {

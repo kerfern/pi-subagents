@@ -29,6 +29,13 @@ import { buildParentContext, extractText } from "./context.js";
 import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
+import {
+  announceChildLifecycle,
+  type ChildLifecycleBus,
+  type ChildSessionLifecyclePayload,
+  emitChildLifecycle,
+  SUBAGENT_CHILD_BOUND,
+} from "./lifecycle-events.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
@@ -649,6 +656,12 @@ export interface RunOptions {
 export interface RunResult {
   responseText: string;
   session: AgentSession;
+  /**
+   * Releases this run's claim on the child's lifecycle announcement. Handed to
+   * the manager with the session: whoever tears the session down releases it, so
+   * a discarded attempt (provider retry) cannot leave the child registered.
+   */
+  lifecycleRelease?: () => void;
   /** True if the agent was hard-aborted (max_turns + grace exceeded). */
   aborted: boolean;
   /** True if the agent was steered to wrap up (hit soft turn limit) but finished in time. */
@@ -1376,10 +1389,33 @@ export async function runAgent(
   );
 
   let closeConfirmationRun: (() => void) | undefined;
+  // Set once the child is announced, so a run that never reaches the caller
+  // (bind failure, provider error before retry) still unregisters exactly once.
+  let announcedSession: { bus: ChildLifecycleBus | undefined; payload: ChildSessionLifecyclePayload } | undefined;
+  let releaseAnnouncement: (() => void) | undefined;
+  let runCompleted = false;
+  // Once extensions are bound, the manager owns the session through
+  // `onSessionCreated`; disposing it here would invalidate the extension ctx it
+  // still holds (pi throws on any later use). Only a bind failure leaves a
+  // session no one owns.
+  let bound = false;
   try {
     closeConfirmationRun = options.childConfirmation?.beginRun(options.signal);
     if (options.childConfirmation) childConfirmationBySession.set(session, options.childConfirmation);
     const uiContext = options.childConfirmation?.uiContext;
+
+    // Contract (pi-permission-system docs/subagent-integration.md): announce the
+    // child on the shared bus, synchronously and before bindExtensions, so the
+    // child's own extension instance registers itself the moment it loads.
+    const childSessionId = session.sessionManager?.getSessionId?.();
+    const parentSessionId = ctx.sessionManager?.getSessionId?.();
+    const lifecyclePayload = childSessionId === undefined
+      ? undefined
+      : { sessionId: childSessionId, ...(parentSessionId !== undefined ? { parentSessionId } : {}) };
+    if (lifecyclePayload !== undefined) {
+      announcedSession = { bus: options.pi?.events, payload: lifecyclePayload };
+      releaseAnnouncement = announceChildLifecycle(announcedSession.bus, lifecyclePayload);
+    }
 
     // Bind extensions so that session_start fires and extensions can initialize
     // (e.g. loading credentials, setting up state). Tool gating already happened
@@ -1394,6 +1430,13 @@ export async function runAgent(
       });
     },
   });
+  bound = true;
+
+  // `bound` only after a successful bind — it is the signal that lets a listener
+  // alarm about a child that loaded extensions without announcing itself first.
+  if (lifecyclePayload !== undefined) {
+    emitChildLifecycle(options.pi?.events, SUBAGENT_CHILD_BOUND, lifecyclePayload);
+  }
 
   // With `allowedToolNames` unset, the registry is scoped by `excludeTools` but
   // the ACTIVE set still needs managing: pi activates only its four default
@@ -1473,17 +1516,34 @@ export async function runAgent(
       ? `The agent's StructuredOutput call did not match the required schema: ${structuredCapture.lastError}`
       : "The agent did not report its answer through StructuredOutput."
     : undefined;
+  runCompleted = true;
   return {
     responseText,
     session,
     aborted: run.aborted,
     steered: run.steered,
     failure: finalTurnError(session, startLen) ?? structuredFailure,
+    ...(releaseAnnouncement !== undefined ? { lifecycleRelease: releaseAnnouncement } : {}),
     ...(structuredCapture?.json !== undefined ? { structuredJson: structuredCapture.json } : {}),
     ...(structuredRetried ? { structuredRetried } : {}),
   };
   } finally {
     closeConfirmationRun?.();
+    // A run that never returned cannot hand its announcement on with the result.
+    // Before a successful bind nothing else ever sees the session, so tear it
+    // down here too; after a bind the manager owns it and will dispose it itself.
+    if (!runCompleted) {
+      if (!bound) {
+        try {
+          if (session.extensionRunner?.hasHandlers?.("session_shutdown")) {
+            await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          }
+        } catch { /* a partial session must degrade, not take the teardown down */ }
+        try { session.dispose?.(); } catch { /* ignore */ }
+      }
+      // Released either way: a late manager release of the same owner is a no-op.
+      try { releaseAnnouncement?.(); } catch { /* never throw from teardown */ }
+    }
   }
 }
 

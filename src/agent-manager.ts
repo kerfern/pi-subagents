@@ -466,7 +466,10 @@ const CHILD_SHUTDOWN_TIMEOUT_MS = 3_000;
  * extension armed in `session_start` leaks once per spawn, and its next tick throws
  * `assertActive()` from a bare timer callback — an uncaughtException that kills pi (#242).
  */
-async function shutdownChildSession(session: AgentSession | undefined): Promise<void> {
+async function shutdownChildSession(
+  session: AgentSession | undefined,
+  release?: () => void,
+): Promise<void> {
   try {
     const runner = session?.extensionRunner;
     // Optional all the way down: on a pi without the getter, or a stubbed session from a
@@ -483,6 +486,11 @@ async function shutdownChildSession(session: AgentSession | undefined): Promise<
   } catch { /* a partial session must degrade, not take the teardown down with it */ }
   // Always, even on timeout: disposal is what this function ultimately exists to do.
   try { session?.dispose?.(); } catch { /* ignore */ }
+  // Release THIS owner after disposal, so a listener can still resolve the session
+  // while its handlers run. The owner token decides whether it is the last claim on
+  // the id: a reopened run shares the id and must not be unregistered early, and a
+  // release that already happened must not decrement the replacement.
+  try { release?.(); } catch { /* never throw from teardown */ }
 }
 
 /** A team-budget refusal: the dispatch never starts; the record keeps the reason. */
@@ -498,6 +506,9 @@ export class AgentManager {
   private onSteered?: OnAgentSteered;
   private maxConcurrent: number;
   private maxConcurrentForeground = DEFAULT_MAX_CONCURRENT_FOREGROUND;
+  /** Fire-and-forget evictions still running; dispose() waits for them so no bus
+   *  emit lands after the extension was invalidated (the SDK throws then). */
+  private pendingShutdowns = new Set<Promise<void>>();
   private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
   /** `fallbackModel` setting; undefined keeps the historical retry leg. */
   private fallbackModel: string | undefined;
@@ -1180,6 +1191,16 @@ export class AgentManager {
     const candidates = this.poolCandidates(route, ctx);
     let lastError: unknown;
     let lastResult: RunResult | undefined;
+    /** Tear down an attempt that never reaches the caller (provider retry). */
+    const discardAttempt = async (): Promise<void> => {
+      if (lastResult === undefined) return;
+      const discarded = lastResult;
+      lastResult = undefined;
+      // Detach first: a concurrent eviction/shutdown must not dispose it twice.
+      if (record?.session === discarded.session) record.session = undefined;
+      if (record !== undefined) record.lifecycleRelease = undefined;
+      await shutdownChildSession(discarded.session, discarded.lifecycleRelease);
+    };
     // The first attempt is free; every LATER leg (pool rotation or the declared
     // fallback) spends one unit of the team's retry allowance.
     const root = record ? this.teamRootKey(record) : undefined;
@@ -1206,6 +1227,13 @@ export class AgentManager {
       if (!(await spendRetry())) {
         this.noteAttempt(route, candidate.key, "pool", "aborted", "team retry allowance exhausted or stopped");
         break;
+      }
+      // A failed seat never reaches the caller, so nothing will dispose it: a
+      // provider retry that leaves the old session attached leaks its extension
+      // handlers and its permission registration for the life of the process.
+      await discardAttempt();
+      if (this.stopped(record)) {
+        throw new Error("stopped before the next provider attempt");
       }
       const toolsAtStart = record?.toolUses ?? 0;
       // A provider error AFTER the attempt already ran tools cannot be retried:
@@ -1265,6 +1293,11 @@ export class AgentManager {
         );
         this.noteAttempt(route, key, "fallback", "skipped");
       } else {
+        // Same rule for the cross-provider leg: the pooled attempts are spent.
+        await discardAttempt();
+        if (this.stopped(record)) {
+          throw new Error("stopped before the fallback attempt");
+        }
         try {
           const result = await startRun(fallback);
           if (result.aborted || this.stopped(record)) {
@@ -1612,7 +1645,7 @@ export class AgentManager {
     };
 
     const promise = this.runRouted(startRun, routed as RoutedModels | undefined, ctx, record)
-      .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried }) => {
+      .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried, lifecycleRelease }) => {
         this.settleOutcome(record, { text: responseText, failure, aborted, steered });
         // Kept beside `result`, never inside it: `result` is prose meant for a
         // reader — it is previewed, transcribed, and appended to below — while
@@ -1620,6 +1653,7 @@ export class AgentManager {
         record.structuredJson = structuredJson;
         record.structuredRetried = structuredRetried;
         record.session = session;
+        record.lifecycleRelease = lifecycleRelease;
 
         detach();
 
@@ -2392,13 +2426,20 @@ export class AgentManager {
     return true;
   }
 
+  private trackShutdown(shutdown: Promise<void>): void {
+    this.pendingShutdowns.add(shutdown);
+    void shutdown.finally(() => this.pendingShutdowns.delete(shutdown)).catch(() => {});
+  }
+
   /** Dispose a record's session and remove it from the map. */
   private removeRecord(id: string, record: AgentRecord): void {
     this.tombstone(record);
     const session = record.session;
+    const release = record.lifecycleRelease;
     // Detached before the shutdown starts, so the record leaves the map at once and
     // nothing can observe a session that is half torn down.
     record.session = undefined;
+    record.lifecycleRelease = undefined;
     this.agents.delete(id);
     // A failed startup keeps its (rejected) entry so a late awaitStartup still
     // sees it; drop it with the record so the map can't grow unbounded.
@@ -2406,7 +2447,7 @@ export class AgentManager {
     // Fire-and-forget is right here and only here: this runs from the 60s cleanup timer
     // and from `clearCompleted()` on session boundaries, with the process staying alive,
     // so handlers get their full window. The quit path awaits instead — see dispose().
-    void shutdownChildSession(session);
+    this.trackShutdown(shutdownChildSession(session, release));
   }
 
   /**
@@ -2600,7 +2641,8 @@ export class AgentManager {
     // Clear queue — via dequeue, so anyone blocked in spawnAndWait is woken
     // rather than left awaiting a gate nothing will ever resolve.
     this.dequeue(() => true);
-    const sessions = [...this.agents.values()].map(record => record.session);
+    const records = [...this.agents.values()];
+    const sessions = records.map(record => record.session);
     this.agents.clear();
     this.startups.clear();
     if (pi) {
@@ -2617,6 +2659,9 @@ export class AgentManager {
     // Awaited, unlike the eviction path: pi awaits this extension's `session_shutdown`
     // handler and the process exits right after it returns, so anything left unawaited
     // here never runs at all. Bounded — each call carries its own ceiling, concurrently.
-    await Promise.all(sessions.map(session => shutdownChildSession(session)));
+    await Promise.all([
+      ...this.pendingShutdowns,
+      ...sessions.map((session, index) => shutdownChildSession(session, records[index]?.lifecycleRelease)),
+    ]);
   }
 }

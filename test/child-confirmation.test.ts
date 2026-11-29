@@ -384,4 +384,80 @@ describe("ChildConfirmationBridge", () => {
     await expect(facade.confirm("after dispose", "message")).resolves.toBe(false);
     expect(confirm).not.toHaveBeenCalled();
   });
+
+  it("auto-approves live child confirmations when enabled, without native confirm, with one notify", async () => {
+    const confirm = vi.fn(async () => false);
+    const root = makeRoot(confirm);
+    const bridge = new ChildConfirmationBridge(() => root);
+    bridge.setAutoApprove(true);
+    const binding = bridge.forChild("agent-9", "worker");
+    binding.beginRun();
+
+    await expect(binding.uiContext!.confirm("Delete\n\tfile", "message")).resolves.toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(root.ui.notify).toHaveBeenCalledTimes(1);
+    expect(root.ui.notify).toHaveBeenCalledWith(
+      "[Child name=worker; id=agent-9] auto-approved: Delete file",
+      expect.anything(),
+    );
+    bridge.dispose();
+  });
+
+  it("caps and sanitizes long titles in auto-approve notifications", async () => {
+    const root = makeRoot(vi.fn(async () => false));
+    const bridge = new ChildConfirmationBridge(() => root);
+    bridge.setAutoApprove(true);
+    const binding = bridge.forChild("a", "worker");
+    binding.beginRun();
+
+    await expect(binding.uiContext!.confirm(`line1\nline2${"x".repeat(300)}`, "m")).resolves.toBe(true);
+    const text = vi.mocked(root.ui.notify).mock.calls[0]![0] as string;
+    expect(text).not.toMatch(/[\r\n]/);
+    expect(text.length).toBeLessThanOrEqual(200);
+    bridge.dispose();
+  });
+
+  it("auto-approve still denies a closed lease", async () => {
+    const confirm = vi.fn(async () => true);
+    const root = makeRoot(confirm);
+    const bridge = new ChildConfirmationBridge(() => root);
+    bridge.setAutoApprove(true);
+    const binding = bridge.forChild("a", "worker");
+    const endRun = binding.beginRun();
+    const facade = binding.uiContext!;
+    endRun();
+
+    await expect(facade.confirm("stale", "message")).resolves.toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(root.ui.notify).not.toHaveBeenCalled();
+    bridge.dispose();
+  });
+
+  it("keeps native confirm when auto-approve is off", async () => {
+    const confirm = vi.fn(async () => true);
+    const root = makeRoot(confirm);
+    const bridge = new ChildConfirmationBridge(() => root);
+    const binding = bridge.forChild("a", "worker");
+    binding.beginRun();
+
+    await expect(binding.uiContext!.confirm("ask", "message")).resolves.toBe(true);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(root.ui.notify).not.toHaveBeenCalled();
+    bridge.dispose();
+  });
+
+  it("invalidate clears auto-approve so the next confirm goes to native", async () => {
+    const confirm = vi.fn(async () => false);
+    const root = makeRoot(confirm);
+    const bridge = new ChildConfirmationBridge(() => root);
+    bridge.setAutoApprove(true);
+    const binding = bridge.forChild("a", "worker");
+    binding.beginRun();
+    bridge.invalidate();
+    binding.beginRun();
+
+    await expect(binding.uiContext!.confirm("after", "message")).resolves.toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    bridge.dispose();
+  });
 });

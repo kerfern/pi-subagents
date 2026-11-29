@@ -298,6 +298,25 @@ function buildNotificationDetails(record: AgentRecord, resultMaxLen: number, act
 export const WORKFLOW_FILE_FLAG = "subagents-workflow-file";
 
 /**
+ * The permission extension's launch flag. We must NOT register it too: Pi's
+ * resource loader treats two extensions declaring one flag as a fatal
+ * conflict ("Flag \"--auto-approve\" conflicts with ..."), and `pi.getFlag`
+ * only answers for the calling extension's own registrations.
+ *
+ * The raw argv is the same source the host parses for that boolean flag, so
+ * presence means enabled. An embedded SDK launch that passes flag values
+ * without argv therefore stays manual — the safe default.
+ */
+export const AUTO_APPROVE_FLAG = "auto-approve";
+
+/** Whether this process was launched with `--auto-approve` (boolean: presence). */
+export function autoApproveRequested(argv: readonly string[] = process.argv): boolean {
+  const exact = `--${AUTO_APPROVE_FLAG}`;
+  const assigned = `${exact}=`;
+  return argv.some((arg) => arg === exact || arg.startsWith(assigned));
+}
+
+/**
  * Re-exported from where they now live, because this is where they were
  * defined and a consumer (or a test) that matched a session entry on
  * {@link WORKFLOW_ENTRY_TYPE} imports it from here.
@@ -406,6 +425,9 @@ export default function (pi: ExtensionAPI) {
       `Run a workflow script at startup: --${WORKFLOW_FILE_FLAG}=<path>. ` +
       "Use the `=` form — the space form consumes the next argument, which would swallow a following prompt.",
   });
+  // No flag registration here: the permission extension owns `--auto-approve`,
+  // and a second declaration is a fatal load conflict. The value is read from
+  // argv at session_start instead (see the docblock above).
 
   // Read directly rather than waiting for applyAndEmitLoaded below: these decide
   // the initial load, which happens hundreds of lines before settings are applied.
@@ -856,6 +878,7 @@ export default function (pi: ExtensionAPI) {
     const nextUi = ctx.hasUI ? ctx.ui : undefined;
     if (currentCtx !== undefined && previousUi !== nextUi) confirmationBridge.invalidate();
     currentCtx = ctx;
+    if (ownsManagerRegistry) confirmationBridge.setAutoApprove(autoApproveRequested());
     // Pi resolves project trust before the first session starts, so this is the
     // earliest honest answer. The activation-time load defaulted to untrusted,
     // so a trusted project's `packages[]` only becomes visible now.

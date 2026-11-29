@@ -233,6 +233,8 @@ export interface AgentRecord {
   startedAt: number;
   completedAt?: number;
   session?: AgentSession;
+  /** Releases the child lifecycle announcement when this session is torn down. */
+  lifecycleRelease?: () => void;
   abortController?: AbortController;
   promise?: Promise<string>;
   /**
