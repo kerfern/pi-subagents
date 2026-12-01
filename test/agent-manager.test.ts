@@ -401,6 +401,58 @@ describe("AgentManager — nested runtime propagation", () => {
     expect(manager.getRecord(grandchild)?.status).toBe("stopped");
   });
 
+  // What the runner's child drain reads: one parent's own children, split into
+  // settled and still running.
+  it("waitForChild resolves when one of the parent's children settles, and settledChildren lists it", async () => {
+    let finishChild: ((value: any) => void) | undefined;
+    vi.mocked(runAgent)
+      .mockImplementationOnce(() => new Promise(() => {})) // the parent: still running
+      .mockImplementationOnce(() => new Promise(resolve => { finishChild = resolve; }));
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    expect(await manager.waitForChild(parentId)).toBe(false); // nothing to wait for
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    expect(manager.settledChildren(parentId)).toEqual([]);
+    // Startup ending also wakes a waiter (the drain just loops); wait past it.
+    await manager.awaitStartup(childId);
+
+    let woke = false;
+    const waiting = manager.waitForChild(parentId).then(pending => { woke = true; return pending; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(woke).toBe(false);
+
+    finishChild?.({ responseText: "CHILD_DONE", session: mockSession(), aborted: false, steered: false });
+    expect(await waiting).toBe(true);
+    expect(manager.settledChildren(parentId).map(r => r.id)).toEqual([childId]);
+    expect(manager.getRecord(childId)?.result).toBe("CHILD_DONE");
+    // Another agent's children are not this parent's.
+    expect(manager.settledChildren(childId)).toEqual([]);
+  });
+
+  it("ignores an old run's still-pending child when waiting for a resumed run", async () => {
+    vi.mocked(runAgent).mockImplementation(() => new Promise(() => {}));
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent", isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    await manager.awaitStartup(childId);
+
+    const since = Date.now() + 1_000;
+    const result = await Promise.race([
+      manager.waitForChild(parentId, since),
+      new Promise<string>(resolve => setTimeout(() => resolve("timeout"), 20)),
+    ]);
+
+    expect(result).toBe(false);
+  });
+
   it("aborts children spawned during a resumed turn", async () => {
     // The spawn settle path already ran, so only resume() can stop what the
     // resumed turn launched — otherwise the child runs on, invisible.
@@ -470,6 +522,28 @@ describe("AgentManager — cleanup timer", () => {
     manager = new AgentManager();
 
     expect((manager as any).cleanupInterval.hasRef()).toBe(false);
+  });
+
+  it("reaps a recent nested child once its parent record is already evicted", async () => {
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "done", session: mockSession(), aborted: false, steered: false,
+    });
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent", isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    await Promise.all([manager.getRecord(parentId)!.promise, manager.getRecord(childId)!.promise]);
+
+    manager.getRecord(parentId)!.completedAt = 0;
+    manager.getRecord(childId)!.completedAt = Date.now();
+    (manager as any).cleanup();
+
+    expect(manager.getRecord(parentId)).toBeUndefined();
+    expect(manager.getRecord(childId)).toBeUndefined();
   });
 });
 
@@ -929,6 +1003,35 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
       await manager.getRecord(id)!.promise;
       return id;
     }
+
+    it("refuses a resume while a stopped run is still unwinding, and allows it once it settles", async () => {
+      const id = await spawnSettled();
+      await manager.awaitStartup(id);
+      vi.mocked(resumeAgent).mockClear();
+
+      let release!: () => void;
+      const unwound = new Promise<void>(resolve => { release = resolve; });
+      vi.mocked(resumeAgent).mockImplementationOnce(async () => {
+        await unwound;
+        return { text: "late", aborted: false, steered: false } as any;
+      });
+      const first = await manager.resume(id, "first", undefined, { isBackground: true });
+      expect(first?.status).toBe("running");
+      const firstRun = manager.getRecord(id)!.promise!;
+      manager.abort(id);
+      expect(manager.getRecord(id)?.status).toBe("stopped");
+
+      // The aborted run has not unwound: a second resume must be refused without touching the session.
+      expect(await manager.resume(id, "second")).toBeUndefined();
+      expect(resumeAgent).toHaveBeenCalledTimes(1);
+
+      release();
+      await firstRun;
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "third", aborted: false, steered: false } as any);
+      const after = await manager.resume(id, "third");
+      expect(after).toBeDefined();
+      expect(resumeAgent).toHaveBeenCalledTimes(2);
+    });
 
     it("hands the record's type, the explicit limit and the turn counter to the runner", async () => {
       const id = await spawnSettled();
