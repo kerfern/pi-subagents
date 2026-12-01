@@ -5,7 +5,7 @@
  * boolean from argv, which is where the host parses it.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import subagentsExtension, { autoApproveRequested, AUTO_APPROVE_FLAG } from "../src/index.js";
+import subagentsExtension, { AUTO_APPROVE_FLAG, autoApproveRequested } from "../src/index.js";
 
 function makePi() {
   const lifecycle = new Map<string, any>();
@@ -68,5 +68,14 @@ describe("auto-approve flag wiring", () => {
     expect(autoApproveRequested(["node", "pi", "--auto-approve=false"])).toBe(true);
     // A different flag that merely shares the prefix is not this flag.
     expect(autoApproveRequested(["node", "pi", "--auto-approve-team"])).toBe(false);
+  });
+
+  it("does not read --auto-approve from text after the -- prompt boundary", () => {
+    expect(autoApproveRequested(["node", "pi", "--", "--auto-approve"])).toBe(false);
+    expect(autoApproveRequested(["node", "pi", "--", "--auto-approve=false"])).toBe(false);
+  });
+
+  it("does not consume another option's value as --auto-approve", () => {
+    expect(autoApproveRequested(["node", "pi", "--name", "--auto-approve", "prompt"])).toBe(false);
   });
 });
