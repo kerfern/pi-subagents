@@ -85,7 +85,7 @@ describe("provider pool rotation on a real child 401", () => {
       cwd,
       prompt: "Delegate.",
       primaryProvider: "github-copilot",
-      primaryModelId: "claude-haiku-5.5",
+      primaryModelId: "mai-code-2-flash",
       extraProviderSeats: ["github-copilot-2"],
       beforeRun: () => {
         // vitest.config disables routing process-wide; this suite needs it live.
@@ -116,10 +116,10 @@ describe("provider pool rotation on a real child 401", () => {
     } | undefined);
     const attempts = record?.providerRoute?.attempts;
     expect(attempts?.map((a) => [a.key, a.leg, a.outcome])).toEqual([
-      ["github-copilot/claude-haiku-5.5", "pool", "provider-error"],
-      ["github-copilot-2/claude-haiku-5.5", "pool", "success"],
+      ["github-copilot/mai-code-2-flash", "pool", "provider-error"],
+      ["github-copilot-2/mai-code-2-flash", "pool", "success"],
     ]);
-    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot-2/claude-haiku-5.5");
+    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot-2/mai-code-2-flash");
 
     // Two sessions, and the first is disposed strictly before the second is announced.
     const created = lifecycle.filter(entry => entry.startsWith("created:"));
