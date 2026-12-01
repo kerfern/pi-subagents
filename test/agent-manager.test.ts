@@ -432,6 +432,27 @@ describe("AgentManager — nested runtime propagation", () => {
     expect(manager.settledChildren(childId)).toEqual([]);
   });
 
+  it("ignores an old run's still-pending child when waiting for a resumed run", async () => {
+    vi.mocked(runAgent).mockImplementation(() => new Promise(() => {}));
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent", isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    await manager.awaitStartup(childId);
+
+    const since = Date.now() + 1_000;
+    const result = await Promise.race([
+      manager.waitForChild(parentId, since),
+      new Promise<string>(resolve => setTimeout(() => resolve("timeout"), 20)),
+    ]);
+
+    expect(result).toBe(false);
+  });
+
   it("aborts children spawned during a resumed turn", async () => {
     // The spawn settle path already ran, so only resume() can stop what the
     // resumed turn launched — otherwise the child runs on, invisible.
@@ -501,6 +522,28 @@ describe("AgentManager — cleanup timer", () => {
     manager = new AgentManager();
 
     expect((manager as any).cleanupInterval.hasRef()).toBe(false);
+  });
+
+  it("reaps a recent nested child once its parent record is already evicted", async () => {
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "done", session: mockSession(), aborted: false, steered: false,
+    });
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent", isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    await Promise.all([manager.getRecord(parentId)!.promise, manager.getRecord(childId)!.promise]);
+
+    manager.getRecord(parentId)!.completedAt = 0;
+    manager.getRecord(childId)!.completedAt = Date.now();
+    (manager as any).cleanup();
+
+    expect(manager.getRecord(parentId)).toBeUndefined();
+    expect(manager.getRecord(childId)).toBeUndefined();
   });
 });
 

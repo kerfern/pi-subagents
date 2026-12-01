@@ -796,7 +796,7 @@ async function drainChildren(
       });
     });
     try {
-      const childPending = drain.manager.waitForChild(drain.parentAgentId);
+      const childPending = drain.manager.waitForChild(drain.parentAgentId, since);
       if (!(await abortable(Promise.race([childPending, steered.then(() => true)]), signal))) return;
     } catch {
       return; // stopped while waiting: the settle path stops the children

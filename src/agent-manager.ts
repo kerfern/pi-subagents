@@ -681,11 +681,15 @@ export class AgentManager {
     let n = 0;
     for (const record of this.agents.values()) {
       if (record.parentAgentId === undefined || record.workflowId !== undefined) continue;
-      // A stopped child still holds its slot until its run settles: abort()
-      // only fires the controller, and the child keeps tearing down until its
-      // promise leaves `unsettled`. Counting it as free would let a new nested
-      // child start beside the one that is still running.
-      if (record.status === "running" || (record.status === "stopped" && record.promise !== undefined && this.unsettled.has(record.promise))) n++;
+      // A stopped/completed child can still hold cleanup or other teardown
+      // work after its outcome is recorded. Abort marks status at once, and
+      // worktree cleanup can span an async settle tail. The unsettled run is
+      // the only authority that this nested slot is still occupied.
+      if (
+        record.status === "running" ||
+        this.startups.has(record.id) ||
+        (record.promise !== undefined && this.unsettled.has(record.promise))
+      ) n++;
     }
     return n;
   }
@@ -1787,9 +1791,9 @@ export class AgentManager {
    * starting up. False at once when none is pending, so a caller can loop on it
    * until its children are all done.
    */
-  async waitForChild(parentId: string): Promise<boolean> {
+  async waitForChild(parentId: string, since = 0): Promise<boolean> {
     const pending = [...this.agents.values()]
-      .filter(r => r.parentAgentId === parentId)
+      .filter(r => r.parentAgentId === parentId && r.startedAt >= since)
       .flatMap(r => this.pendingRun(r));
     if (pending.length === 0) return false;
     await Promise.race(pending.map(p => p.then(() => {}, () => {})));
@@ -2482,11 +2486,15 @@ export class AgentManager {
     const cutoff = Date.now() - 10 * 60_000;
     for (const [id, record] of this.agents) {
       if (record.status === "running" || record.status === "queued") continue;
-      if ((record.completedAt ?? 0) >= cutoff) continue;
       // A nested child runs in memory, so eviction is final, and its parent is
-      // its only reader: keep it while the parent stays. The map is in spawn
-      // order, so the sweep that evicts the parent reaches its children after.
-      if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId)) continue;
+      // its only reader. Keep it while the parent stays; if the parent is gone,
+      // reap it regardless of age so no nested orphan survives the sweep.
+      if (record.parentAgentId !== undefined) {
+        if (this.agents.has(record.parentAgentId)) continue;
+        this.removeRecord(id, record);
+        continue;
+      }
+      if ((record.completedAt ?? 0) >= cutoff) continue;
       this.removeRecord(id, record);
     }
   }
@@ -2522,7 +2530,37 @@ export class AgentManager {
     this.tombstones.clear();
   }
 
-  /** Whether any agents are still running or queued. */
+  /** IDs of top-level agents still running, queued, or unwinding after settle. */
+  pendingTopLevelIds(): string[] {
+    const ids: string[] = [];
+    for (const r of this.agents.values()) {
+      if (r.parentAgentId !== undefined || r.workflowId !== undefined) continue;
+      if (
+        r.status === "running" ||
+        r.status === "queued" ||
+        this.startups.has(r.id) ||
+        (r.promise !== undefined && this.unsettled.has(r.promise))
+      ) ids.push(r.id);
+    }
+    return ids;
+  }
+
+  /** Count top-level agents still running, queued, or unwinding after settle. */
+  pendingTopLevelCount(): number {
+    return this.pendingTopLevelIds().length;
+  }
+
+  /** Whether any run is still running/queued or unwinding through settle-tail cleanup. */
+  hasPendingWork(): boolean {
+    return [...this.agents.values()].some(r =>
+      r.status === "running" ||
+      r.status === "queued" ||
+      this.startups.has(r.id) ||
+      (r.promise !== undefined && this.unsettled.has(r.promise)),
+    );
+  }
+
+  /** Whether any agents are still running or queued by status. */
   hasRunning(): boolean {
     return [...this.agents.values()].some(
       r => r.status === "running" || r.status === "queued",
@@ -2617,20 +2655,19 @@ export class AgentManager {
     return false;
   }
 
-  /** Wait for all running and queued agents to complete (including queued ones). */
+  /** Wait for all running/queued agents and their settle-tail cleanup to finish. */
   async waitForAll(): Promise<void> {
     // Loop because drainQueue respects the concurrency limit — as running
-    // agents finish they start queued ones, which need awaiting too.
+    // agents finish they start queued ones, which need awaiting too.  Read the
+    // unsettled promise set, not just status: settleOutcome can mark a run
+    // completed before worktree cleanup and onComplete still need to finish.
     while (true) {
       this.drainQueue();
       const pending: Promise<unknown>[] = [];
       for (const record of this.agents.values()) {
-        if (record.status !== "running" && record.status !== "queued") continue;
-        // An agent whose worktree is still being created is "running" with no
-        // `promise` yet — without its startup the wait would return too early.
         const startup = this.startups.get(record.id);
         if (startup) pending.push(startup);
-        if (record.promise) pending.push(record.promise);
+        if (record.promise && this.unsettled.has(record.promise)) pending.push(record.promise);
       }
       if (pending.length === 0) break;
       await Promise.allSettled(pending);

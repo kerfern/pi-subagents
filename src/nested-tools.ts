@@ -100,7 +100,7 @@ export interface NestedAgentManager {
   /** The children `parentId` owns whose runs have settled. */
   settledChildren(parentId: string): AgentRecord[];
   /** Wait for one of `parentId`'s pending children to settle; false at once when none is pending. */
-  waitForChild(parentId: string): Promise<boolean>;
+  waitForChild(parentId: string, since?: number): Promise<boolean>;
 }
 
 export interface NestedToolContext {
