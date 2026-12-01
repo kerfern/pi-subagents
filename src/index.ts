@@ -577,6 +577,12 @@ export default function (pi: ExtensionAPI) {
     ownsManagerRegistry && currentCtx?.hasUI ? currentCtx : undefined,
   );
 
+  // Agents cut off by the headless ceiling are intentionally unreported.
+  // Keep their ids through the late settle path so a cleanup-tail onComplete
+  // cannot recreate an outbox item after the parent has stopped waiting.
+  const headlessCeilingStoppedIds = new Set<string>();
+  const headlessCeilingStoppedWorkflowIds = new Set<string>();
+
   // Background completion: route through group join or send individual nudge
   const manager = new AgentManager((record) => {
     if (record.workflowId !== undefined) {
@@ -599,6 +605,17 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
 
     if (!isTopLevelAgent(record)) return;
+
+    // A headless ceiling has already dropped this run's late notification.
+    // Consume/cancel if its promise settles after the bounded post-abort grace.
+    if (headlessCeilingStoppedIds.delete(record.id)) {
+      outbox.cancel(record.id);
+      agentActivity.delete(record.id);
+      widget.markFinished(record.id);
+      fleet.onAgentFinished(record.id);
+      widget.update();
+      return;
+    }
 
     // Skip notification if result was already consumed via get_subagent_result
     if (record.resultConsumed) {
@@ -1605,14 +1622,14 @@ export default function (pi: ExtensionAPI) {
   let headlessWaitMinutes = 0;
   /** A `-p` with no prompt never starts a run, so nothing can drain into one. */
   let runStarted = false;
+  const HEADLESS_POST_ABORT_GRACE_MS = 3_000;
   /** Set by `session_shutdown`, which stops every workflow; one settling afterwards has no session to report to. */
   let sessionEnded = false;
-  const isHeadless = (ctx: ExtensionContext) => ctx.mode === "print" || ctx.mode === "json";
-  const hasBackgroundWork = () => manager.hasRunning() || workflowRuns.size > 0;
+  const isHeadless = (ctx: ExtensionContext) => ctx.mode === undefined || ctx.mode === "print" || ctx.mode === "json";
+  const hasBackgroundWork = () => manager.hasPendingWork() || workflowRuns.size > 0;
   const allBackgroundWorkSettled = () => Promise.allSettled([manager.waitForAll(), ...workflowRuns]);
   function describeBackgroundWork(): string {
-    const agents = manager.listAgents()
-      .filter(r => isTopLevelAgent(r) && (r.status === "running" || r.status === "queued")).length;
+    const agents = manager.pendingTopLevelCount();
     return [
       agents > 0 ? `${agents} agent${agents === 1 ? "" : "s"}` : "",
       workflowRuns.size > 0 ? `${workflowRuns.size} workflow${workflowRuns.size === 1 ? "" : "s"}` : "",
@@ -1622,39 +1639,58 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", () => { runStarted = true; });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (!isHeadless(ctx) || !hasBackgroundWork()) return;
+    if (!isHeadless(ctx)) return;
     // A failed or aborted final turn ends the run; forcing a continuation into
     // it would reopen a run pi is tearing down (mirrors CompletionOutbox.onTurnEnd,
     // which suppresses on "aborted"/"error"). pi already short-circuits the abort
     // case before this boundary; guarding it too is harmless and symmetric.
     if (event.outcome !== "completed") return;
-    process.stderr.write(
-      `[pi-subagents] Waiting for background work to finish (${describeBackgroundWork()}). Press Ctrl+C to exit now.\n`,
-    );
-    // Per drain, as Claude Code measures from when the session last went idle.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const ceiling = headlessWaitMinutes > 0
-      ? new Promise<"ceiling">(resolve => { timer = setTimeout(() => resolve("ceiling"), headlessWaitMinutes * 60_000); })
-      : undefined;
-    try {
-      // Loops: a workflow starts agents, and a finished agent starts a queued one.
-      while (hasBackgroundWork()) {
-        const settled = allBackgroundWorkSettled();
-        if ((await (ceiling ? Promise.race([settled, ceiling]) : settled)) !== "ceiling") continue;
-        process.stderr.write(
-          `[pi-subagents] Background work still running after ${headlessWaitMinutes} min (${describeBackgroundWork()}); ` +
-            "stopping it. Set headlessWaitMinutes to 0 to wait indefinitely.\n",
-        );
-        for (const task of workflowTasks.values()) task.abortController.abort();
-        manager.abortAll();
-        // The stderr line is the report: drop the "stopped" notifications rather
-        // than spend a turn on them, or leave them for the outbox's idle timer.
-        await allBackgroundWorkSettled();
-        outbox.take();
-        return;
+    if (hasBackgroundWork()) {
+      process.stderr.write(
+        `[pi-subagents] Waiting for background work to finish (${describeBackgroundWork()}). Press Ctrl+C to exit now.\n`,
+      );
+      // Per drain, as Claude Code measures from when the session last went idle.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ceiling = headlessWaitMinutes > 0
+        ? new Promise<"ceiling">(resolve => { timer = setTimeout(() => resolve("ceiling"), headlessWaitMinutes * 60_000); })
+        : undefined;
+      try {
+        // Loops: a workflow starts agents, and a finished agent starts a queued one.
+        while (hasBackgroundWork()) {
+          const settled = allBackgroundWorkSettled();
+          if ((await (ceiling ? Promise.race([settled, ceiling]) : settled)) !== "ceiling") continue;
+          process.stderr.write(
+            `[pi-subagents] Background work still running after ${headlessWaitMinutes} min (${describeBackgroundWork()}); ` +
+              "stopping it. Set headlessWaitMinutes to 0 to wait indefinitely.\n",
+          );
+          for (const task of workflowTasks.values()) {
+            if (task.status === "running" || task.status === "paused") {
+              headlessCeilingStoppedWorkflowIds.add(task.id);
+              outbox.cancel(task.id);
+              task.abortController.abort();
+            }
+          }
+          for (const id of manager.pendingTopLevelIds()) {
+            headlessCeilingStoppedIds.add(id);
+            outbox.cancel(id);
+          }
+          manager.abortAll();
+          // Give cooperative shutdown and worktree cleanup a short, bounded grace.
+          // An abort-resistant child must not turn the headless ceiling into an
+          // unbounded wait. Late onComplete/callback notifications are suppressed.
+          let postAbortTimer: ReturnType<typeof setTimeout> | undefined;
+          const postAbortGrace = new Promise<"post-abort-grace">(resolve => {
+            postAbortTimer = setTimeout(() => resolve("post-abort-grace"), HEADLESS_POST_ABORT_GRACE_MS);
+          });
+          await Promise.race([allBackgroundWorkSettled(), postAbortGrace]);
+          if (postAbortTimer) clearTimeout(postAbortTimer);
+          for (const id of headlessCeilingStoppedIds) outbox.cancel(id);
+          outbox.take();
+          return;
+        }
+      } finally {
+        clearTimeout(timer);
       }
-    } finally {
-      clearTimeout(timer);
     }
     const message = outbox.take();
     if (!message) return;
@@ -2868,6 +2904,10 @@ Terse command-style prompts produce shallow, generic work.
    */
   function notifyWorkflowFinished(task: WorkflowTask) {
     redrawWorkflowSurfaces(task);
+    if (headlessCeilingStoppedWorkflowIds.delete(task.id)) {
+      outbox.cancel(task.id);
+      return;
+    }
     const result = workflowResultText(task);
     const message = {
       content: formatWorkflowNotification(task),

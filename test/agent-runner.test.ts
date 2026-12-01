@@ -1309,6 +1309,24 @@ describe("agent-runner child drain", () => {
     expect(stale.resultConsumed).toBeUndefined();
   });
 
+  it("passes the resumed-run start boundary to the nested-child wait", async () => {
+    const { session } = createSession("ANSWER");
+    const waitForChild = vi.fn((_parentId: string, since?: number) =>
+      since === undefined ? new Promise<boolean>(() => {}) : Promise.resolve(false));
+    const manager = { settledChildren: () => [], waitForChild };
+
+    const resumed = resumeAgent(session as any, "go", {
+      type: "Explore", children: { manager: manager as any, parentAgentId: "p" },
+    });
+    const outcome = await Promise.race([
+      resumed,
+      new Promise<string>(resolve => setTimeout(() => resolve("timeout"), 50)),
+    ]);
+
+    expect(outcome).not.toBe("timeout");
+    expect(waitForChild).toHaveBeenCalledWith("p", expect.any(Number));
+  });
+
   // While it waits no prompt is active, so pi only queues a steer: without a
   // turn to carry it, it would sit until a child finished.
   it("runs a steer that arrives while it waits as the next turn", async () => {
