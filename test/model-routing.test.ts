@@ -96,17 +96,18 @@ describe("restore + migration", () => {
     expect(state.migratedFrom).toBe(LEGACY_ROUTING_STATE_TYPE);
   });
 
-  it("routes reviewer, Plan, and advisor to Sol/xhigh; ordinary agents use Mai Code 2 Flash/off", () => {
+  it("routes reviewer, Plan, and advisor to Sol/xhigh; ordinary agents use DeepSeek v4.1 Flash/off", () => {
     const state = restoreRoutingState([], [
       { provider: "openai-codex", id: "gpt-6.2-sol" },
-      { provider: "github-copilot", id: "mai-code-2-flash" },
+      // A model id with slashes of its own: the shipped shared default.
+      { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" },
     ]);
     for (const role of ["reviewer", "Plan", "advisor"]) {
       expect(modelForSubagent(state, role)).toBe("openai-codex/gpt-6.2-sol");
       expect(thinkingForSubagent(state, role)).toBe("xhigh");
     }
     for (const role of ["worker", "Explore", "implementer", "custom-role"]) {
-      expect(modelForSubagent(state, role)).toBe("github-copilot/mai-code-2-flash");
+      expect(modelForSubagent(state, role)).toBe("commandcode/deepseek/deepseek-v4.1-flash");
       expect(thinkingForSubagent(state, role)).toBe("off");
     }
   });
