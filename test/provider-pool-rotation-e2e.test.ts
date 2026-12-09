@@ -56,7 +56,7 @@ describe("provider pool rotation on a real child 401", () => {
     writeFileSync(
       join(cwd, ".pi", "subagents.json"),
       JSON.stringify({
-        providerPool: { strategy: "fill_first", members: ["github-copilot", "github-copilot-2"] },
+        providerPool: { strategy: "fill_first", members: ["commandcode", "github-copilot"] },
         fallbackModel: "none",
       }),
     );
@@ -84,9 +84,9 @@ describe("provider pool rotation on a real child 401", () => {
       eventBus: bus,
       cwd,
       prompt: "Delegate.",
-      primaryProvider: "github-copilot",
-      primaryModelId: "mai-code-2-flash",
-      extraProviderSeats: ["github-copilot-2"],
+      primaryProvider: "commandcode",
+      primaryModelId: "deepseek/deepseek-v4.1-flash",
+      extraProviderSeats: ["github-copilot"],
       beforeRun: () => {
         // vitest.config disables routing process-wide; this suite needs it live.
         delete process.env.PI_SUBAGENTS_MODEL_ROUTING;
@@ -116,10 +116,10 @@ describe("provider pool rotation on a real child 401", () => {
     } | undefined);
     const attempts = record?.providerRoute?.attempts;
     expect(attempts?.map((a) => [a.key, a.leg, a.outcome])).toEqual([
-      ["github-copilot/mai-code-2-flash", "pool", "provider-error"],
-      ["github-copilot-2/mai-code-2-flash", "pool", "success"],
+      ["commandcode/deepseek/deepseek-v4.1-flash", "pool", "provider-error"],
+      ["github-copilot/deepseek/deepseek-v4.1-flash", "pool", "success"],
     ]);
-    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot-2/mai-code-2-flash");
+    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot/deepseek/deepseek-v4.1-flash");
 
     // Two sessions, and the first is disposed strictly before the second is announced.
     const created = lifecycle.filter(entry => entry.startsWith("created:"));
