@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath, sep } from "node:path";
-import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, parseArgs } from "@earendil-works/pi-coding-agent";
+import { type AgentSession, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, parseArgs, VERSION } from "@earendil-works/pi-coding-agent";
 import { Container, fuzzyFilter, Input, isKeyRelease, matchesKey, type ScrollViewScrollbar, type SelectItem, SelectList, type SettingItem, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
@@ -309,9 +309,68 @@ export const WORKFLOW_FILE_FLAG = "subagents-workflow-file";
  */
 export const AUTO_APPROVE_FLAG = "auto-approve";
 
+/** Strict public-version gate for Pi's `--agent-dir` argv preprocessing. */
+export function supportsAgentDirArgVersion(version: unknown): boolean {
+  if (typeof version !== "string" || version.length === 0 || /\s/.test(version)) return false;
+  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version);
+  if (!match) return false;
+  const core = [match[1], match[2], match[3]];
+  if (core.some((part) => part.length > 1 && part.startsWith("0"))) return false;
+  const prerelease = match[4];
+  if (prerelease) {
+    for (const identifier of prerelease.split(".")) {
+      if (/^\d+$/.test(identifier) && identifier.length > 1 && identifier.startsWith("0")) return false;
+    }
+  }
+  const major = Number(core[0]);
+  const minor = Number(core[1]);
+  return major > 1 || (major === 1 && minor >= 7);
+}
+
 /** Whether this process was launched with `--auto-approve` (boolean: presence). */
 export function autoApproveRequested(argv: readonly string[] = process.argv): boolean {
-  const parsed = parseArgs([...argv]);
+  const executable = argv[0] ?? "";
+  const launchScript = argv[1] ?? "";
+  const hasLaunchPrefix =
+    (executable === "node" ||
+      executable === "bun" ||
+      executable.endsWith("/node") ||
+      executable.endsWith("\\node") ||
+      executable.endsWith("/node.exe") ||
+      executable.endsWith("\\node.exe") ||
+      executable.endsWith("/bun") ||
+      executable.endsWith("\\bun")) &&
+    (launchScript === "pi" ||
+      launchScript.endsWith(".js") ||
+      launchScript.endsWith(".mjs") ||
+      launchScript.endsWith("/pi") ||
+      launchScript.endsWith("\\pi"));
+  let supportsAgentDirArg = (globalThis as typeof globalThis & { [key: symbol]: unknown })[Symbol.for("pi-jev-agent-dir-preprocess")] === true;
+  if (!supportsAgentDirArg) {
+    supportsAgentDirArg = supportsAgentDirArgVersion(VERSION);
+  }
+
+  const startupArgs = hasLaunchPrefix ? argv.slice(2) : argv;
+  const routedArgs: string[] = [];
+
+  for (let i = 0; i < startupArgs.length; i++) {
+    const arg = startupArgs[i];
+    if (arg === "--") {
+      routedArgs.push(...startupArgs.slice(i));
+      break;
+    }
+    if (supportsAgentDirArg && arg === "--agent-dir") {
+      if (i + 1 >= startupArgs.length) {
+        routedArgs.push(arg);
+        continue;
+      }
+      i++;
+      continue;
+    }
+    routedArgs.push(arg);
+  }
+
+  const parsed = parseArgs(routedArgs);
   return parsed.unknownFlags.has(AUTO_APPROVE_FLAG);
 }
 

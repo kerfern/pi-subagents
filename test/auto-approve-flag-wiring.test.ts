@@ -5,7 +5,20 @@
  * boolean from argv, which is where the host parses it.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import subagentsExtension, { AUTO_APPROVE_FLAG, autoApproveRequested } from "../src/index.js";
+import subagentsExtension, { AUTO_APPROVE_FLAG, autoApproveRequested, supportsAgentDirArgVersion } from "../src/index.js";
+
+describe("strict Pi agent-dir version support", () => {
+  it("rejects malformed versions and accepts full 1.7+ SemVer", () => {
+    expect(supportsAgentDirArgVersion("1.6.0")).toBe(false);
+    expect(supportsAgentDirArgVersion("1.7oops")).toBe(false);
+    expect(supportsAgentDirArgVersion("1.6e2.0")).toBe(false);
+    expect(supportsAgentDirArgVersion("1.07.0")).toBe(false);
+    expect(supportsAgentDirArgVersion("1.7.0-01")).toBe(false);
+    expect(supportsAgentDirArgVersion(" 1.7.0")).toBe(false);
+    expect(supportsAgentDirArgVersion("1.7.0")).toBe(true);
+    expect(supportsAgentDirArgVersion("1.8.0-beta.1")).toBe(true);
+  });
+});
 
 function makePi() {
   const lifecycle = new Map<string, any>();
@@ -39,6 +52,8 @@ function ctx() {
 describe("auto-approve flag wiring", () => {
   afterEach(() => {
     delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
+    delete process.env.PI_JEV_AGENT_DIR_PREPROCESS;
+    delete (globalThis as any)[Symbol.for("pi-jev-agent-dir-preprocess")];
     vi.restoreAllMocks();
   });
 
@@ -77,5 +92,108 @@ describe("auto-approve flag wiring", () => {
 
   it("does not consume another option's value as --auto-approve", () => {
     expect(autoApproveRequested(["node", "pi", "--name", "--auto-approve", "prompt"])).toBe(false);
+  });
+
+  it("strips --agent-dir value pairs before parsing approval on Pi 1.7+", () => {
+    (globalThis as any)[Symbol.for("pi-jev-agent-dir-preprocess")] = true;
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--name",
+        "--agent-dir",
+        "--auto-approve=true",
+        "prompt",
+      ]),
+    ).toBe(false);
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--name",
+        "--agent-dir",
+        "/tmp/pi-agent",
+        "--auto-approve=true",
+        "prompt",
+      ]),
+    ).toBe(false);
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "prompt",
+        "--agent-dir",
+        "--",
+        "--auto-approve=true",
+      ]),
+    ).toBe(true);
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--agent-dir",
+        "--",
+        "--agent-dir",
+        "/tmp/pi-agent",
+        "--auto-approve=true",
+        "--",
+        "prompt",
+      ]),
+    ).toBe(true);
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--agent-dir",
+        "--",
+        "--",
+        "--auto-approve=true",
+        "prompt",
+      ]),
+    ).toBe(false);
+
+    delete (globalThis as any)[Symbol.for("pi-jev-agent-dir-preprocess")];
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--name",
+        "--agent-dir",
+        "--",
+        "prompt",
+        "--auto-approve=true",
+      ]),
+    ).toBe(false);
+
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--agent-dir",
+        "--",
+        "--auto-approve=true",
+      ]),
+    ).toBe(false);
+  });
+
+  it("ignores an inherited environment marker", () => {
+    delete (globalThis as any)[Symbol.for("pi-jev-agent-dir-preprocess")];
+    process.env.PI_JEV_AGENT_DIR_PREPROCESS = "1";
+    expect(
+      autoApproveRequested([
+        "node",
+        "pi",
+        "--name",
+        "--agent-dir",
+        "--",
+        "prompt",
+        "--auto-approve=true",
+      ]),
+    ).toBe(false);
   });
 });
