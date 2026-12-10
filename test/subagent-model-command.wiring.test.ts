@@ -315,7 +315,7 @@ describe("the Agent tool under a live route", () => {
         { provider: "openai-codex", id: "gpt-6.2-sol" },
         // The shipped shared default must be served, or the refusal under test
         // would be "routing unavailable" rather than the override conflict.
-        { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" },
+        { provider: "openai-codex", id: "gpt-6-luna" },
       ]),
     )).rejects.toThrow(/override/i);
   });
@@ -403,7 +403,7 @@ describe("routing restore on session start", () => {
 
     expect(statuses.at(-1)).toEqual({
       key: ROUTING_KEY,
-      text: "🧿: openai-codex/gpt-6.2-sol (xhigh) | 👷🏻‍♂️: commandcode/deepseek/deepseek-v4.1-flash (off)",
+      text: "🧿: openai-codex/gpt-6.2-sol (xhigh) | 👷🏻‍♂️: openai-codex/gpt-6-luna (off)",
     });
     expect(notes.some(note => note.level === "warning" && note.text.includes("gone/x"))).toBe(true);
   });
