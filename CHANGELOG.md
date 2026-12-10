@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Agent-dir values no longer hide explicit approval from bridged confirmations.** On Pi 1.7+, `--agent-dir <dir>` pairs before the prompt delimiter are stripped before the confirmation bridge parses argv, including when `--` is the directory value, so explicit bare or `=true`/`=false` approval matches Pi routing. Pi 1.6 keeps raw argv semantics and text after `--` stays prompt text.
+
 - **The CommandCode quota read accepts the provider's "no reset pending" sentinel and refuses an unmapped plan with an actionable reason.** The rolling windows report `resetAt: 0` when nothing is pending, which the adapter rejected as a malformed instant; they now normalize to `null` and the policy records such a window as uncalibrated rather than learning a reserve across a boundary it never saw. A subscription that carries only a `priceId` and no `planId` refuses with a detail naming the missing mapping instead of a bare `schema`, because the monthly pool is keyed by plan and is never inferred from a billing identifier. Defaults are unchanged: the guard is still opt-in, and nothing about a stream of unguarded traffic changes.
 - **Quota-guard status and settings failures stay truthful.** Successful quota reads clear stale `unsupported` markers without lifting policy holds; failed provider-toggle writes warn and leave the current session unchanged; unrelated settings saves preserve current provider switches.
 - **Subagent confirmations reach root UI.** Child extension `ui.confirm` requests now use a manager-owned queue and the active root dialog UI; only explicit native approval succeeds. Headless, canceled, timed-out, aborted, or stale requests deny.
