@@ -7,6 +7,11 @@
 // off: it fails the moment the default path grows an await, a counter or a
 // queue entry.
 //
+// A blocking spawn past the cap is NOT parked behind the cap: it is charged to
+// the background pool instead, so a parallel batch still overlaps. It stays a
+// blocking, inline call (isBackground is untouched) and only the slot it
+// occupies moves. If the background pool is full too, it queues there.
+//
 // The hangs are the dangerous failures here, not the assertion failures: a
 // queued record has no promise to await, and pi has no tool-execution timeout
 // anywhere, so a release() that never fires waits forever. Every test that
@@ -69,9 +74,15 @@ const bg = (manager: AgentManager, prompt: string, options: any = {}) =>
     ...options,
   });
 
-/** The record a spawnAndWait created, before it has necessarily started. */
+/** The record a spawn created, before it has necessarily started. */
 const recordFor = (manager: AgentManager, prompt: string) =>
   manager.listAgents().find(a => a.description === prompt)!;
+
+/** The two pool counters, which are otherwise only observable indirectly. */
+const poolCounts = (manager: AgentManager) => ({
+  foreground: (manager as any).runningForeground as number,
+  background: (manager as any).runningBackground as number,
+});
 
 describe("maxConcurrentForeground", () => {
   let manager: AgentManager;
@@ -106,30 +117,214 @@ describe("maxConcurrentForeground", () => {
     for (const p of ["a", "b", "c"]) expect(recordFor(manager, p).status).toBe("running");
   });
 
-  it("queues blocking spawns past the limit and starts them as slots free, in order", async () => {
+  it("charges a single blocking spawn to the foreground pool", async () => {
+    const resolvers = controllableRuns();
+    manager = new AgentManager();
+    manager.setMaxConcurrentForeground(1);
+
+    const first = fg(manager, "a");
+    expect(recordFor(manager, "a").chargedPool).toBe("foreground");
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 0 });
+
+    resolvers.get("a")!();
+    await first;
+    expect(poolCounts(manager)).toEqual({ foreground: 0, background: 0 });
+  });
+
+  // The point of the change: a second blocking call in the same message must
+  // not wait for the first. It runs on background capacity, still inline.
+  it("overlaps two blocking top-level spawns, one foreground and one background", async () => {
     const resolvers = controllableRuns();
     manager = new AgentManager();
     manager.setMaxConcurrentForeground(1);
 
     const first = fg(manager, "a");
     const second = fg(manager, "b");
+
+    // Both started before either settled.
+    expect(runAgent).toHaveBeenCalledTimes(2);
+    expect(recordFor(manager, "a").chargedPool).toBe("foreground");
+    expect(recordFor(manager, "b").chargedPool).toBe("background");
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 1 });
+
+    // Still a blocking call: no background flag, no notification, and the
+    // caller awaits it inline like any other.
+    expect(recordFor(manager, "b").isBackground).toBe(false);
+    expect(recordFor(manager, "b").blocking).toBe(true);
+    expect(recordFor(manager, "b").status).toBe("running");
+
+    resolvers.get("a")!();
+    resolvers.get("b")!();
+    await Promise.all([first, second]);
+    expect(poolCounts(manager)).toEqual({ foreground: 0, background: 0 });
+  });
+
+  it("charges a third blocking spawn to background too, while background has room", () => {
+    controllableRuns();
+    manager = new AgentManager();
+    manager.setMaxConcurrentForeground(1);
+
+    void fg(manager, "a");
+    void fg(manager, "b");
+    void fg(manager, "c");
+
+    expect(runAgent).toHaveBeenCalledTimes(3);
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 2 });
+    for (const p of ["a", "b", "c"]) expect(recordFor(manager, p).status).toBe("running");
+  });
+
+  // Overflow has a home, and when that home is full it queues there and drains
+  // FIFO as its slots free.
+  it("queues overflow on the background pool when it is saturated, draining FIFO", async () => {
+    const resolvers = controllableRuns();
+    manager = new AgentManager(undefined, 1); // maxConcurrent = 1
+    manager.setMaxConcurrentForeground(1);
+
+    const holder = fg(manager, "holder");
+    bg(manager, "bg-holder");
+    const second = fg(manager, "b");
     const third = fg(manager, "c");
 
-    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(recordFor(manager, "holder").chargedPool).toBe("foreground");
     expect(recordFor(manager, "b").status).toBe("queued");
     expect(recordFor(manager, "c").status).toBe("queued");
 
-    resolvers.get("a")!();
-    expect(await first).toMatchObject({ record: { status: "completed", result: "a-result" } });
-
-    // FIFO: "b" was queued first, so "b" runs — not "c".
+    resolvers.get("bg-holder")!();
+    await flush();
+    // FIFO: "b" queued first.
     expect(recordFor(manager, "b").status).toBe("running");
+    expect(recordFor(manager, "b").chargedPool).toBe("background");
     expect(recordFor(manager, "c").status).toBe("queued");
 
     resolvers.get("b")!();
-    expect(await second).toMatchObject({ record: { result: "b-result" } });
+    await second;
+    await flush();
+    expect(recordFor(manager, "c").status).toBe("running");
+
+    resolvers.get("holder")!();
     resolvers.get("c")!();
-    expect(await third).toMatchObject({ record: { result: "c-result" } });
+    await Promise.all([holder, third]);
+  });
+
+  // A blocking overflow queued on background when it was saturated must move
+  // into a foreground slot the moment one frees: startAgent recomputes poolFor,
+  // so leaving it queued would delay inline work behind background capacity.
+  it("moves a background-queued blocking overflow into a freed foreground slot", async () => {
+    const resolvers = controllableRuns();
+    manager = new AgentManager(undefined, 1); // maxConcurrent = 1
+    manager.setMaxConcurrentForeground(1);
+
+    const holder = fg(manager, "holder");
+    bg(manager, "bg-holder");
+    const overflow = fg(manager, "overflow");
+
+    expect(recordFor(manager, "holder").chargedPool).toBe("foreground");
+    expect(recordFor(manager, "bg-holder").chargedPool).toBe("background");
+    expect(recordFor(manager, "overflow").status).toBe("queued");
+    expect((manager as any).queue.find((e: any) => e.id === recordFor(manager, "overflow").id)?.pool)
+      .toBe("background");
+
+    resolvers.get("holder")!();
+    await holder;
+    await flush();
+
+    expect(recordFor(manager, "overflow").status).toBe("running");
+    expect(recordFor(manager, "overflow").chargedPool).toBe("foreground");
+    // It moved pools; it did not steal the background holder's slot.
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 1 });
+
+    resolvers.get("bg-holder")!();
+    resolvers.get("overflow")!();
+    await overflow;
+    await flush();
+    expect(poolCounts(manager)).toEqual({ foreground: 0, background: 0 });
+  });
+
+  // settleRun releases record.chargedPool. An overflow run that settled the
+  // foreground counter instead would free a slot it never held.
+  it("releases the background slot, not the foreground one, when overflow settles", async () => {
+    const resolvers = controllableRuns();
+    manager = new AgentManager(undefined, 2);
+    manager.setMaxConcurrentForeground(1);
+
+    void fg(manager, "a"); // foreground
+    const overflow = fg(manager, "b"); // background
+    void fg(manager, "c"); // background
+
+    resolvers.get("b")!();
+    await overflow;
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 1 });
+
+    // "a" still holds the only foreground slot, so this cannot take it.
+    void fg(manager, "d");
+    expect(recordFor(manager, "d").chargedPool).toBe("background");
+
+    // Once "a" settles the foreground slot really is free again.
+    resolvers.get("a")!();
+    await flush();
+    void fg(manager, "e");
+    expect(recordFor(manager, "e").chargedPool).toBe("foreground");
+  });
+
+  // Both counters must come back to zero whichever run settles first; a leak in
+  // either direction shows up as the next spawn being charged to the wrong pool.
+  for (const order of [["a", "b"], ["b", "a"]] as const) {
+    it(`returns both counters to zero when settling ${order[0]} first`, async () => {
+      const resolvers = controllableRuns();
+      manager = new AgentManager(undefined, 1);
+      manager.setMaxConcurrentForeground(1);
+
+      const a = fg(manager, "a"); // foreground
+      const b = fg(manager, "b"); // background
+      const promises: Record<string, Promise<any>> = { a, b };
+
+      for (const name of order) {
+        resolvers.get(name)!();
+        await promises[name];
+        await flush();
+      }
+      expect(poolCounts(manager)).toEqual({ foreground: 0, background: 0 });
+
+      // A fresh blocking spawn takes foreground, and a background spawn still
+      // finds the background slot (a leak in either counter queues it).
+      void fg(manager, "c");
+      expect(recordFor(manager, "c").chargedPool).toBe("foreground");
+      bg(manager, "bg-next");
+      expect(recordFor(manager, "bg-next").status).toBe("running");
+    });
+  }
+
+  it("starts a bypassQueue spawn at the limit, and still counts its slot", () => {
+    controllableRuns();
+    manager = new AgentManager(undefined, 1);
+    manager.setMaxConcurrentForeground(1);
+
+    void fg(manager, "holder");
+    void fg(manager, "scheduled", { bypassQueue: true });
+    expect(recordFor(manager, "scheduled").status).toBe("running");
+    expect(recordFor(manager, "scheduled").chargedPool).toBe("background");
+
+    // Counted, not invisible: the background pool is now full, so the next
+    // ordinary blocking spawn queues.
+    void fg(manager, "next");
+    expect(recordFor(manager, "next").status).toBe("queued");
+  });
+
+  // Detached spawns block nobody, so bounding them buys nothing — and would
+  // park a record with no one waiting to release it. README documents RPC
+  // spawns as starting immediately whatever isBackground says.
+  it("does not queue a detached spawn, even one flagged isBackground: false", () => {
+    controllableRuns();
+    manager = new AgentManager();
+    manager.setMaxConcurrentForeground(1);
+
+    void fg(manager, "holder");
+    manager.spawn(mockPi, mockCtx, "general-purpose", "rpc", {
+      description: "rpc",
+      isBackground: false,
+    });
+
+    expect(recordFor(manager, "rpc").status).toBe("running");
   });
 
   // The deadlock guard. A nested child's parent is blocked AWAITING it, so
@@ -155,9 +350,9 @@ describe("maxConcurrentForeground", () => {
   // here as well and `maxConcurrentForeground: 1` serializes every workflow on
   // the machine, one agent at a time, however wide the script asked to fan out.
   // Same exemption, and the same `isTopLevelAgent` test, as the background pool.
-  it("never queues a workflow's children, which the run already bounds", async () => {
+  it("never queues a workflow's children, which the run already bounds", () => {
     controllableRuns();
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     void fg(manager, "wf-a", { workflowId: "wf1" });
@@ -169,20 +364,21 @@ describe("maxConcurrentForeground", () => {
     expect(recordFor(manager, "wf-c").status).toBe("running");
     expect(runAgent).toHaveBeenCalledTimes(3);
 
-    // The session's own blocking work is still bounded — the exemption is for
-    // the workflow's children, not a hole in the limit.
+    // The session's own blocking work still takes the foreground slot first,
+    // and its overflow queues once the background capacity is gone.
     void fg(manager, "mine-1");
+    bg(manager, "bg-holder");
     void fg(manager, "mine-2");
-    expect(recordFor(manager, "mine-1").status).toBe("running");
+    expect(recordFor(manager, "mine-1").chargedPool).toBe("foreground");
     expect(recordFor(manager, "mine-2").status).toBe("queued");
   });
 
-  // The requirement from #253: the two pools must not be able to starve each
-  // other. The whole reason foreground was exempt from maxConcurrent is that a
-  // full background pool must never block the main session's blocking work.
-  it("is independent of the background pool, in both directions", async () => {
+  // A saturated background pool cannot stop the FIRST blocking spawn from
+  // taking the foreground slot; only the overflow has to wait for background
+  // capacity.
+  it("starts the first blocking spawn even when the background pool is full", () => {
     controllableRuns();
-    manager = new AgentManager(undefined, 1); // maxConcurrent = 1
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     bg(manager, "bg1");
@@ -190,46 +386,13 @@ describe("maxConcurrentForeground", () => {
     expect(recordFor(manager, "bg1").status).toBe("running");
     expect(recordFor(manager, "bg2").status).toBe("queued"); // background pool full
 
-    // A blocking spawn is not charged to the saturated background pool.
     void fg(manager, "fg1");
     expect(recordFor(manager, "fg1").status).toBe("running");
+    expect(recordFor(manager, "fg1").chargedPool).toBe("foreground");
 
-    // ...and the now-saturated foreground pool does not queue anything else.
+    // ...while overflow now shares the background pool and waits with it.
     void fg(manager, "fg2");
     expect(recordFor(manager, "fg2").status).toBe("queued");
-    expect(recordFor(manager, "bg2").status).toBe("queued"); // still only bg1's slot
-  });
-
-  // Detached spawns block nobody, so bounding them buys nothing — and would
-  // park a record with no one waiting to release it. README documents RPC
-  // spawns as starting immediately whatever isBackground says.
-  it("does not queue a detached spawn, even one flagged isBackground: false", () => {
-    controllableRuns();
-    manager = new AgentManager();
-    manager.setMaxConcurrentForeground(1);
-
-    void fg(manager, "holder");
-    manager.spawn(mockPi, mockCtx, "general-purpose", "rpc", {
-      description: "rpc",
-      isBackground: false,
-    });
-
-    expect(recordFor(manager, "rpc").status).toBe("running");
-  });
-
-  it("starts a bypassQueue spawn at the limit, and still counts its slot", async () => {
-    controllableRuns();
-    manager = new AgentManager();
-    manager.setMaxConcurrentForeground(1);
-
-    void fg(manager, "holder");
-    void fg(manager, "scheduled", { bypassQueue: true });
-    expect(recordFor(manager, "scheduled").status).toBe("running");
-
-    // Counted, not invisible: the pool is now over its limit, so the next
-    // ordinary blocking spawn queues.
-    void fg(manager, "next");
-    expect(recordFor(manager, "next").status).toBe("queued");
   });
 
   describe("cancellation", () => {
@@ -237,10 +400,11 @@ describe("maxConcurrentForeground", () => {
     // pi's Promise.all for the entire tool batch, killing unrelated tool calls.
     it("resolves — never rejects — when a queued agent is aborted", async () => {
       const resolvers = controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       void fg(manager, "holder");
+      bg(manager, "bg-holder");
       const queued = fg(manager, "victim");
       const victimId = recordFor(manager, "victim").id;
 
@@ -251,18 +415,20 @@ describe("maxConcurrentForeground", () => {
       expect(record.promise).toBeUndefined();
       expect(record.completedAt).toBeDefined();
 
-      // Freeing the slot must not resurrect it.
+      // Freeing a slot must not resurrect it.
+      resolvers.get("bg-holder")!();
       resolvers.get("holder")!();
       await flush();
-      expect(runAgent).toHaveBeenCalledTimes(1);
+      expect(runAgent).toHaveBeenCalledTimes(2); // holder + bg-holder, never victim
     });
 
     it("releases a queued agent when the caller's signal aborts (Esc)", async () => {
       controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       void fg(manager, "holder");
+      bg(manager, "bg-holder");
       const controller = new AbortController();
       const queued = fg(manager, "victim", { signal: controller.signal });
       expect(recordFor(manager, "victim").status).toBe("queued");
@@ -275,16 +441,17 @@ describe("maxConcurrentForeground", () => {
     // here would wait forever — pi has no tool-execution timeout to bail out.
     it("never enqueues a spawn whose signal is already aborted", async () => {
       controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       void fg(manager, "holder");
+      bg(manager, "bg-holder");
       const controller = new AbortController();
       controller.abort();
 
       const { record } = await fg(manager, "victim", { signal: controller.signal });
       expect(record.status).toBe("stopped");
-      expect(runAgent).toHaveBeenCalledTimes(1);
+      expect(runAgent).toHaveBeenCalledTimes(2);
     });
 
     // The one behaviour change that is NOT gated on the setting. Before the
@@ -292,7 +459,7 @@ describe("maxConcurrentForeground", () => {
     // which never fires — so the agent ran to completion beyond the reach of
     // Esc or /agents. A queued spawn made that reachable often enough to fix;
     // this pins it for the UNQUEUED path too, with the pool off.
-    it("stops an immediate spawn whose signal is already aborted, pool off", async () => {
+    it("stops an immediate spawn whose signal is already aborted, pool off", () => {
       controllableRuns();
       manager = new AgentManager();
       expect(manager.getMaxConcurrentForeground()).toBe(0);
@@ -307,10 +474,11 @@ describe("maxConcurrentForeground", () => {
 
     it("releases queued waiters on abortAll()", async () => {
       controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       void fg(manager, "holder");
+      bg(manager, "bg-holder");
       const queued = fg(manager, "victim");
 
       manager.abortAll();
@@ -321,10 +489,11 @@ describe("maxConcurrentForeground", () => {
     // in this file into a hung suite instead of a red one.
     it("releases queued waiters on dispose()", async () => {
       controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       void fg(manager, "holder");
+      bg(manager, "bg-holder");
       const queued = fg(manager, "victim");
 
       await manager.dispose();
@@ -333,40 +502,42 @@ describe("maxConcurrentForeground", () => {
   });
 
   describe("slot accounting", () => {
-    it("frees the slot when a foreground agent fails", async () => {
+    it("frees the foreground slot when a foreground agent fails", async () => {
       const rejectors = new Map<string, (e: unknown) => void>();
       vi.mocked(runAgent).mockImplementation((_c: any, _t: any, prompt: any) =>
         new Promise<any>((_resolve, reject) => { rejectors.set(prompt as string, reject); }),
       );
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       const first = fg(manager, "a");
-      void fg(manager, "b");
-      expect(recordFor(manager, "b").status).toBe("queued");
+      expect(recordFor(manager, "a").chargedPool).toBe("foreground");
 
       rejectors.get("a")!(new Error("boom"));
       expect((await first).record.status).toBe("error");
-      expect(recordFor(manager, "b").status).toBe("running");
+
+      // The next blocking spawn gets the freed foreground slot, not background.
+      void fg(manager, "b");
+      expect(recordFor(manager, "b").chargedPool).toBe("foreground");
     });
 
     // Decrementing in abort() as well as in the settle path is a double-free
-    // that permanently lifts the limit. Three at a limit of one catches it: a
-    // double-free would start the third immediately.
+    // that permanently lifts the limit. With the foreground counter at -1 both
+    // "b" and "c" would take foreground slots; correctly only "b" does.
     it("frees the slot exactly once when a running agent is aborted", async () => {
       const resolvers = controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
       manager.setMaxConcurrentForeground(1);
 
       const first = fg(manager, "a");
-      void fg(manager, "b");
-      void fg(manager, "c");
-
       manager.abort(recordFor(manager, "a").id);
       resolvers.get("a")!(); // the aborted run still settles normally
       await first;
 
-      expect(recordFor(manager, "b").status).toBe("running");
+      void fg(manager, "b");
+      expect(recordFor(manager, "b").chargedPool).toBe("foreground");
+      bg(manager, "bg-holder"); // background capacity now gone
+      void fg(manager, "c");
       expect(recordFor(manager, "c").status).toBe("queued");
     });
   });
@@ -375,20 +546,24 @@ describe("maxConcurrentForeground", () => {
   // immediate path. Queue pressure must not silently turn that into a result.
   it("rethrows a drain-time startup failure, and keeps draining", async () => {
     const resolvers = controllableRuns();
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     vi.mocked(createWorktree).mockReturnValue(undefined as any);
 
-    const first = fg(manager, "holder");
+    const holder = fg(manager, "holder");
+    bg(manager, "bg-holder");
     const doomed = fg(manager, "doomed", { isolation: "worktree" });
+    // Attach before it can reject, so the drain-time failure is never briefly
+    // unhandled.
+    const doomedResult = expect(doomed).rejects.toThrow(/worktree/i);
     const after = fg(manager, "after");
     expect(recordFor(manager, "doomed").status).toBe("queued");
 
-    resolvers.get("holder")!();
-    await first;
+    resolvers.get("bg-holder")!();
+    await flush();
 
-    await expect(doomed).rejects.toThrow(/worktree/i);
+    await doomedResult;
     expect(recordFor(manager, "doomed").status).toBe("error");
     // The throw above IS the caller's report. Left unconsumed, the record would
     // also nudge the session — the same failure delivered twice, and only for
@@ -397,22 +572,38 @@ describe("maxConcurrentForeground", () => {
 
     // The failure freed nothing, but it also blocked nothing.
     expect(recordFor(manager, "after").status).toBe("running");
+    resolvers.get("holder")!();
     resolvers.get("after")!();
-    await after;
+    await Promise.all([holder, after]);
   });
 
-  it("drains immediately when the limit is raised or cleared", async () => {
+  it("stops bounding blocking spawns once the limit is cleared", () => {
     controllableRuns();
     manager = new AgentManager();
     manager.setMaxConcurrentForeground(1);
 
     void fg(manager, "a");
+    expect(recordFor(manager, "a").chargedPool).toBe("foreground");
+    manager.setMaxConcurrentForeground(0); // back to unlimited
+    // Unlimited means no slot is charged at all, which is the default path.
+    void fg(manager, "b");
+    expect(recordFor(manager, "b").chargedPool).toBeUndefined();
+    expect(runAgent).toHaveBeenCalledTimes(2);
+  });
+
+  it("drains background-queued overflow when the background limit is raised", () => {
+    controllableRuns();
+    manager = new AgentManager(undefined, 1);
+    manager.setMaxConcurrentForeground(1);
+
+    void fg(manager, "a");
     void fg(manager, "b");
     void fg(manager, "c");
-    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(runAgent).toHaveBeenCalledTimes(2);
+    expect(recordFor(manager, "c").status).toBe("queued");
 
-    manager.setMaxConcurrentForeground(0); // back to unlimited
-    expect(runAgent).toHaveBeenCalledTimes(3);
+    manager.setMaxConcurrent(2);
+    expect(recordFor(manager, "c").status).toBe("running");
   });
 
   // The acquire/release pair must agree even though the limit between them is
@@ -437,23 +628,26 @@ describe("maxConcurrentForeground", () => {
       void fg(manager, "b");
       await flush();
       expect(recordFor(manager, "b").status).toBe("running");
+      expect(recordFor(manager, "b").chargedPool).toBe("foreground");
     });
 
     it("does not release a slot a newly-set limit was never charged", async () => {
       const resolvers = controllableRuns();
-      manager = new AgentManager();
+      manager = new AgentManager(undefined, 1);
 
       const a = fg(manager, "a"); // unlimited — takes no slot
       manager.setMaxConcurrentForeground(1);
+      bg(manager, "bg-holder"); // background capacity taken
       resolvers.get("a")!();
       await a;
       await flush();
 
-      // The counter must still be 0, not -1: a -1 silently lifts the limit by one.
+      // The counter must still be 0, not -1: a -1 silently lifts the limit by
+      // one, and "c" would then take a foreground slot instead of queueing.
       void fg(manager, "b");
       void fg(manager, "c");
       await flush();
-      expect(recordFor(manager, "b").status).toBe("running");
+      expect(recordFor(manager, "b").chargedPool).toBe("foreground");
       expect(recordFor(manager, "c").status).toBe("queued");
     });
   });
@@ -465,18 +659,21 @@ describe("maxConcurrentForeground", () => {
     expect(manager.getMaxConcurrentForeground()).toBe(0);
   });
 
-  it("counts a queued foreground agent as active, and waitForAll waits it out", async () => {
+  it("counts a queued agent as active, and waitForAll waits it out", async () => {
     const resolvers = controllableRuns();
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     void fg(manager, "a");
+    bg(manager, "bg-holder");
     void fg(manager, "b");
+    expect(recordFor(manager, "b").status).toBe("queued");
     expect(manager.hasRunning()).toBe(true);
 
     const all = manager.waitForAll();
-    resolvers.get("a")!();
+    resolvers.get("bg-holder")!();
     await flush();
+    resolvers.get("a")!();
     resolvers.get("b")!();
     await all;
 
@@ -490,7 +687,7 @@ describe("maxConcurrentForeground", () => {
   // costing the caller its output transcript.
   it("fires each caller's onSpawned hook when its own deferred spawn starts", async () => {
     const resolvers = controllableRuns();
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     const firstHook = vi.fn();
@@ -499,6 +696,7 @@ describe("maxConcurrentForeground", () => {
     const first = manager.spawnAndWait(
       mockPi, mockCtx, "general-purpose", "a", { description: "a" }, firstHook,
     );
+    bg(manager, "bg-holder");
     const second = manager.spawnAndWait(
       mockPi, mockCtx, "general-purpose", "b", { description: "b" }, secondHook,
     );
@@ -506,24 +704,26 @@ describe("maxConcurrentForeground", () => {
     expect(firstHook).toHaveBeenCalledTimes(1);
     expect(secondHook).not.toHaveBeenCalled();
 
-    resolvers.get("a")!();
-    await first;
+    resolvers.get("bg-holder")!();
+    await flush();
 
     expect(secondHook).toHaveBeenCalledTimes(1);
     expect(secondHook).toHaveBeenCalledWith(recordFor(manager, "b").id);
     expect(firstHook).toHaveBeenCalledTimes(1);
 
+    resolvers.get("a")!();
     resolvers.get("b")!();
-    await second;
+    await Promise.all([first, second]);
   });
 
   it("reports how many are ahead when a spawn is queued", () => {
     controllableRuns();
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
     const onQueued = vi.fn();
     void fg(manager, "holder");
+    bg(manager, "bg-holder");
     void fg(manager, "b", { onQueued });
     void fg(manager, "c", { onQueued });
 
@@ -531,26 +731,29 @@ describe("maxConcurrentForeground", () => {
     expect(onQueued).toHaveBeenNthCalledWith(2, recordFor(manager, "c").id, 1);
   });
 
-  // One queue serves both pools, so a saturated foreground pool sitting at the
-  // head must not stall background agents behind it.
-  it("does not let a full foreground queue head-of-line-block the background pool", async () => {
+  // One queue serves every queued entry, so FIFO must hold across a blocking
+  // overflow and an ordinary background spawn: the earlier one starts first.
+  it("drains the shared queue FIFO across a blocking overflow and a background spawn", async () => {
     const resolvers = controllableRuns();
     manager = new AgentManager(undefined, 1);
     manager.setMaxConcurrentForeground(1);
 
-    void fg(manager, "fg-holder");
-    void fg(manager, "fg-queued");
+    void fg(manager, "holder");
     bg(manager, "bg-holder");
-    bg(manager, "bg-queued");
+    const overflow = fg(manager, "overflow");
+    bg(manager, "later");
 
-    expect(recordFor(manager, "fg-queued").status).toBe("queued");
-    expect(recordFor(manager, "bg-queued").status).toBe("queued");
+    expect(recordFor(manager, "overflow").status).toBe("queued");
+    expect(recordFor(manager, "later").status).toBe("queued");
 
-    // Free a BACKGROUND slot while the foreground queue is still stuck.
     resolvers.get("bg-holder")!();
     await flush();
+    expect(recordFor(manager, "overflow").status).toBe("running");
+    expect(recordFor(manager, "later").status).toBe("queued");
 
-    expect(recordFor(manager, "bg-queued").status).toBe("running");
-    expect(recordFor(manager, "fg-queued").status).toBe("queued");
+    resolvers.get("overflow")!();
+    await overflow;
+    await flush();
+    expect(recordFor(manager, "later").status).toBe("running");
   });
 });

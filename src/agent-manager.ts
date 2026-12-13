@@ -719,7 +719,16 @@ export class AgentManager {
    */
   private poolFor(record: AgentRecord): Pool | undefined {
     if (occupiesPoolSlot(record)) return "background";
-    if (this.maxConcurrentForeground > 0 && occupiesForegroundSlot(record)) return "foreground";
+    if (this.maxConcurrentForeground > 0 && occupiesForegroundSlot(record)) {
+      // A blocking top-level spawn past the foreground cap is charged to the
+      // background pool rather than queued behind the cap: pi dispatches one
+      // message's tool calls in parallel, so serializing the batch would make
+      // every call after the first wait on the first. It stays blocking and
+      // inline (isBackground is untouched); only the slot it occupies moves.
+      // If the background pool is full too, it queues there like any other
+      // background work.
+      return this.runningForeground < this.maxConcurrentForeground ? "foreground" : "background";
+    }
     return undefined;
   }
 
@@ -1035,8 +1044,10 @@ export class AgentManager {
         if (queuedPool !== undefined || (err instanceof TeamRefusal)) {
           // Mirrors settleRun: an inline caller gets this failure as a throw
           // out of spawnAndWait, so an unconsumed record would ALSO nudge the
-          // session about it — the same failure reported twice.
-          if (queuedPool === "foreground") record.resultConsumed = true;
+          // session about it — the same failure reported twice. Keyed on the
+          // record, not the queue's pool: a blocking spawn past the foreground
+          // cap now queues on the background pool and is still awaited inline.
+          if (!record.isBackground) record.resultConsumed = true;
           record.status = "error";
           record.error = err instanceof Error ? err.message : String(err);
           record.completedAt = Date.now();
@@ -1844,7 +1855,16 @@ export class AgentManager {
    */
   private drainQueue() {
     for (;;) {
-      const i = this.queue.findIndex(e => this.poolHasRoom(e.pool));
+      const i = this.queue.findIndex(e => {
+        if (this.poolHasRoom(e.pool)) return true;
+        // A blocking overflow queued on background when that pool filled is
+        // still inline work: once a foreground slot frees, startAgent will
+        // recompute it into foreground. Ordinary background entries are not
+        // eligible for foreground.
+        const record = this.agents.get(e.id);
+        return e.pool === "background" && !!record?.blocking && !record.isBackground
+          && this.poolHasRoom("foreground");
+      });
       if (i === -1) return;
       const [next] = this.queue.splice(i, 1);
       const record = this.agents.get(next.id);
@@ -1879,8 +1899,9 @@ export class AgentManager {
 
   /**
    * Spawn an agent and wait for completion (foreground use).
-   * Charged to the foreground pool (`maxConcurrentForeground`), which is
-   * unlimited by default; never to the background one.
+   * Charged to the foreground pool (`maxConcurrentForeground`, unlimited by
+   * default) when it has room; a blocking spawn past that cap is charged to
+   * background capacity instead of queueing behind it, and still runs inline.
    * Returns { id, record } so callers can access the agent ID.
    *
    * @param onSpawned - Called synchronously once the run is kicked off, before

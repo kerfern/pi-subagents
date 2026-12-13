@@ -2628,9 +2628,9 @@ Terse command-style prompts produce shallow, generic work.
       // updates once `execute` has returned), so `streamUpdate` stops building
       // them; the tracker keeps `fgState` live for the widget and FleetView.
       let backgrounded = false;
-      // Set only while the spawn is parked on a foreground concurrency slot
-      // (maxConcurrentForeground); undefined the rest of the time, including
-      // always when the limit is unset.
+      // Set only while the spawn is parked on a concurrency slot (the
+      // foreground slot, or background capacity once that slot is taken);
+      // undefined the rest of the time, including when the limit is unset.
       let queuedAhead: number | undefined;
 
       const streamUpdate = () => {
@@ -2655,7 +2655,7 @@ Terse command-style prompts produce shallow, generic work.
           status: "running",
           activity: queuedAhead === undefined
             ? describeActivity(fgState.activeTools, fgState.responseText)
-            : `queued — waiting for a foreground slot${queuedAhead > 0 ? ` (${queuedAhead} ahead)` : ""}`,
+            : `queued — waiting for an available agent slot${queuedAhead > 0 ? ` (${queuedAhead} ahead)` : ""}`,
           spinnerFrame: spinnerFrame % SPINNER.length,
           // One hint per batch, as in Claude Code: on the earliest call still
           // pending (a Map iterates in insertion order). ctrl+b takes them all.
@@ -3873,7 +3873,7 @@ Terse command-style prompts produce shallow, generic work.
         {
           id: "maxConcurrentForeground",
           label: "Max foreground concurrency",
-          description: "Max concurrent foreground (blocking) agents; extras wait in a queue (0 = unlimited, Enter to type)",
+          description: "Max concurrent foreground (blocking) agents; extras share background capacity and queue only when it is full (0 = unlimited, Enter to type)",
           currentValue: String(mcf),
           values: [String(mcf)],
         },

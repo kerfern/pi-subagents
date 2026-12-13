@@ -55,9 +55,11 @@ function boot(settings: Record<string, unknown> = {}) {
 /** Runs that settle only when their resolver is called, keyed by prompt. */
 function controllableRuns() {
   const resolvers = new Map<string, () => void>();
+  const ids = new Map<string, string>();
   vi.mocked(runAgent).mockImplementation(
     (_c: any, _t: any, prompt: any, opts: any) =>
       new Promise<any>(resolve => {
+        if (opts.agentId) ids.set(prompt as string, opts.agentId);
         opts.onSessionCreated?.({
           dispose: vi.fn(),
           subscribe: vi.fn(() => () => {}),
@@ -72,54 +74,84 @@ function controllableRuns() {
         }));
       }) as any,
   );
-  return resolvers;
+  return { resolvers, ids };
 }
 
-/** Dispatch a blocking Agent call the way pi does — without awaiting it. */
-function callForeground(tools: Map<string, any>, prompt: string, opts: {
+/** Dispatch an Agent call the way pi does — without awaiting it. */
+function callAgent(tools: Map<string, any>, prompt: string, opts: {
   signal?: AbortSignal;
   onUpdate?: (u: any) => void;
+  background?: boolean;
 } = {}) {
   return tools.get("Agent").execute(
     `tc-${prompt}`,
-    { prompt, description: prompt, subagent_type: "general-purpose", run_in_background: false },
+    {
+      prompt,
+      description: prompt,
+      subagent_type: "general-purpose",
+      run_in_background: opts.background ?? false,
+    },
     opts.signal,
     opts.onUpdate,
     ctx(),
   );
 }
 
-describe("maxConcurrentForeground, through the Agent tool", () => {
-  it("runs blocking calls one at a time and returns each its own result", async () => {
-    const { tools } = boot();
-    const resolvers = controllableRuns();
+/** The live manager the extension published on the cross-package registry. */
+function managerOf(): any {
+  return (globalThis as any)[Symbol.for("pi-subagents:manager")];
+}
 
-    const first = callForeground(tools, "alpha");
-    const second = callForeground(tools, "beta");
+/** The live record for a started run, through the published registry. */
+function recordForId(id: string | undefined): any {
+  return id ? managerOf().getRecord(id) : undefined;
+}
+
+describe("maxConcurrentForeground, through the Agent tool", () => {
+  it("overlaps blocking calls, charging exactly one foreground slot", async () => {
+    const { tools } = boot();
+    const { resolvers, ids } = controllableRuns();
+
+    const first = callAgent(tools, "alpha");
+    const second = callAgent(tools, "beta");
     await flush();
 
-    // Only one started; "beta" is parked on the pool.
-    expect(runAgent).toHaveBeenCalledTimes(1);
+    // Both started: overflow runs on background capacity instead of parking
+    // behind the foreground cap.
+    expect(runAgent).toHaveBeenCalledTimes(2);
+    const alpha = recordForId(ids.get("alpha"));
+    const beta = recordForId(ids.get("beta"));
+    expect(alpha.chargedPool).toBe("foreground");
+    expect(beta.chargedPool).toBe("background");
+    // Still a blocking, inline call: only the slot it occupies moved.
+    expect(beta.isBackground).toBe(false);
+    expect(beta.blocking).toBe(true);
+    // Exactly one of the two holds the only foreground slot.
+    expect([alpha, beta].filter(r => r.chargedPool === "foreground" && r.status === "running")).toHaveLength(1);
 
     resolvers.get("alpha")!();
     expect(textOf(await first)).toContain("alpha-RESULT");
-
-    await flush();
-    expect(runAgent).toHaveBeenCalledTimes(2);
     resolvers.get("beta")!();
     expect(textOf(await second)).toContain("beta-RESULT");
+
+    await flush();
+    expect([alpha, beta].filter(r => r.chargedPool === "foreground" && r.status === "running")).toHaveLength(0);
   });
 
   // The Promise.all constraint. A queued agent aborted by Esc must come back as
   // an ordinary stopped result, not as a throw that would take the batch down.
   it("resolves a queued call as STOPPED when the turn is interrupted", async () => {
-    const { tools } = boot();
-    const resolvers = controllableRuns();
+    // Background capacity saturated: the overflow blocking call genuinely queues.
+    const { tools } = boot({ maxConcurrent: 1 });
+    const { resolvers } = controllableRuns();
 
     const controller = new AbortController();
-    const first = callForeground(tools, "alpha");
-    const second = callForeground(tools, "beta", { signal: controller.signal });
+    const first = callAgent(tools, "alpha");
+    const bgHolder = callAgent(tools, "bg-holder", { background: true });
+    const second = callAgent(tools, "beta", { signal: controller.signal });
     await flush();
+    // Saturated background pool: the overflow call is parked, not started.
+    expect(runAgent).toHaveBeenCalledTimes(2);
 
     controller.abort();
 
@@ -127,48 +159,55 @@ describe("maxConcurrentForeground, through the Agent tool", () => {
     expect(textOf(result)).toContain("STOPPED BY THE USER");
     expect(result.isError).toBeFalsy();
 
-    // Freeing the slot must not start the agent the user just stopped.
+    // Freeing the slots must not start the agent the user just stopped.
     resolvers.get("alpha")!();
+    resolvers.get("bg-holder")!();
     await first;
+    await bgHolder;
     await flush();
-    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(runAgent).toHaveBeenCalledTimes(2);
   });
 
   // "thinking…" would be a lie for an agent that has not started and may not
   // for minutes. The row keeps its spinner either way — a status the renderer
   // does not know falls through to raw text and reads as hung.
   it("says it is queued in the live tool result, then stops saying it", async () => {
-    const { tools } = boot();
-    const resolvers = controllableRuns();
+    // Saturated background pool is what makes the overflow call queue.
+    const { tools } = boot({ maxConcurrent: 1 });
+    const { resolvers } = controllableRuns();
 
     const firstUpdates: any[] = [];
     const secondUpdates: any[] = [];
-    const first = callForeground(tools, "alpha", { onUpdate: u => firstUpdates.push(u) });
-    const second = callForeground(tools, "beta", { onUpdate: u => secondUpdates.push(u) });
+    const first = callAgent(tools, "alpha", { onUpdate: u => firstUpdates.push(u) });
+    const bgHolder = callAgent(tools, "bg-holder", { background: true });
+    const second = callAgent(tools, "beta", { onUpdate: u => secondUpdates.push(u) });
     await flush();
 
     const queuedActivity = secondUpdates.map(u => u.details?.activity);
-    expect(queuedActivity.some((a: string) => a?.includes("waiting for a foreground slot"))).toBe(true);
+    expect(queuedActivity.some((a: string) => a?.includes("waiting for an available agent slot"))).toBe(true);
     expect(secondUpdates.at(-1)?.details?.status).toBe("running");
     // The agent that actually started never claims to be queued.
     expect(firstUpdates.every((u: any) => !u.details?.activity?.includes("queued"))).toBe(true);
 
-    resolvers.get("alpha")!();
-    await first;
+    // Freeing background capacity starts the queued call.
+    resolvers.get("bg-holder")!();
     await flush();
 
     const afterStart = secondUpdates.at(-1)?.details?.activity;
-    expect(afterStart).not.toContain("waiting for a foreground slot");
+    expect(afterStart).not.toContain("waiting for an available agent slot");
 
+    resolvers.get("alpha")!();
     resolvers.get("beta")!();
+    await first;
+    await bgHolder;
     await second;
   });
 
   it("leaves blocking calls unbounded when the setting is unset", async () => {
     const { tools } = boot({ maxConcurrentForeground: 0 });
-    const resolvers = controllableRuns();
+    const { resolvers } = controllableRuns();
 
-    const calls = ["a", "b", "c"].map(p => callForeground(tools, p));
+    const calls = ["a", "b", "c"].map(p => callAgent(tools, p));
     await flush();
     expect(runAgent).toHaveBeenCalledTimes(3);
     for (const p of ["a", "b", "c"]) resolvers.get(p)!();
