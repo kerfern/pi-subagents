@@ -780,9 +780,9 @@ Each running agent falls under exactly one limit: top-level agents under one of 
 
 **Background** (`maxConcurrent`, default 10). Excess agents are automatically queued and start as running agents complete. The widget shows queued agents as a collapsed count. Since agents run in the background by default, nearly every spawn takes a slot; the limit was raised from 4 so that ordinary parallel fan-outs don't queue.
 
-**Foreground** (`maxConcurrentForeground`, default `0` = unlimited). Off by default, so nothing changes unless you set it. pi dispatches a message's tool calls through `Promise.all`, so several `Agent` calls with `run_in_background: false` in one message have always started at once — this bounds that. Useful mainly with local models, where parallel agents thrash the prompt cache ([#253](https://github.com/tintinweb/pi-subagents/issues/253)). A queued foreground agent appears in `/agents → Running agents` as `queued` and can be stopped there; its `Agent` call says so while it waits and then returns its result normally.
+**Foreground** (`maxConcurrentForeground`, default `0` = unlimited). Off by default, so nothing changes unless you set it. pi dispatches a message's tool calls through `Promise.all`, so several `Agent` calls with `run_in_background: false` in one message have always started at once; this bounds how many of them hold the foreground slot. Useful mainly with local models, where parallel agents thrash the prompt cache ([#253](https://github.com/tintinweb/pi-subagents/issues/253)). A blocking call past the cap is not parked behind it: it is charged to background capacity and still returns its result inline, so a parallel batch keeps overlapping. It queues only when the background pool is full too, and moves into a freed foreground slot when one opens. A queued agent appears in `/agents → Running agents` as `queued` and can be stopped there; its `Agent` call says so while it waits and then returns its result normally.
 
-The two are deliberately **not** one limit. A foreground agent blocks the parent anyway — the parent could have done that work itself without paying a slot — so charging it to the background pool would let a saturated pool starve the main session.
+The foreground pool is therefore reserved capacity, not a second queue for blocking work: the first blocking agent takes its slot, and further blocking calls share the background pool instead of waiting on the first. When both pools are saturated, blocking work queues with background work rather than jumping ahead of it.
 
 The foreground pool does not cover `resume`: a foreground resume reopens an existing session and never reaches the spawn path, so several blocking resumes in one message can still run at once. A *background* resume does take a background slot and queues behind them like any other background agent.
 
@@ -792,7 +792,7 @@ Claude Code instead has one limit, `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (defau
 
 A [workflow](#subagentworkflow)'s agents are outside all three: a workflow already bounds its own fan-out at `max(1, min(16, cpus - 2))`, and counting its agents twice would let one run fill the session's pool and starve everything else.
 
-Sending a foreground agent to the background moves its slot: it gives up the foreground slot (so a queued blocking `Agent` call can start) and takes a background one. If the background pool is already full it runs above capacity rather than being suspended, and queued background work waits until the count drops back under the limit.
+Sending a foreground agent to the background moves its slot: a run holding the foreground slot gives it up (so a queued blocking `Agent` call can start) and takes a background one; a blocking run already using background capacity keeps that slot, and only result delivery and cancellation ownership change. If the background pool is already full it runs above capacity rather than being suspended, and queued background work waits until the count drops back under the limit. Background concurrency limits running agents, not queue length or waiting time.
 
 ## Join Strategies
 

@@ -1,6 +1,6 @@
 /**
  * foreground-concurrency-print-mode-e2e.test.ts — does `maxConcurrentForeground`
- * actually serialize a turn's blocking `Agent` calls, end to end?
+ * bound a turn's blocking `Agent` calls without serializing them, end to end?
  *
  * The unit and wiring tests call the tool's `execute` directly, twice, without
  * awaiting the first. That MODELS pi's parallel dispatch; it does not prove the
@@ -9,12 +9,13 @@
  * pi's own `executeToolCallsParallel` dispatch them through `Promise.all`.
  *
  * Overlap is measured, not inferred: each child's faux model call increments an
- * in-flight counter, holds for a real interval, then decrements. Two agents
- * running at once drive `maxInFlight` to 2; serialized ones leave it at 1.
+ * in-flight counter, holds for a real interval, then decrements. Both children
+ * running at once drive `maxInFlight` to 2; the cap only decides which pool each
+ * is charged to, so one takes the foreground slot and the overflow runs on
+ * background capacity.
  *
  * The unlimited control case is what makes the limited one meaningful — it
- * proves the detector can see parallelism at all, so `maxInFlight === 1` is a
- * result rather than a broken probe.
+ * proves the detector can see parallelism at all.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -102,23 +103,31 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
     return { maxInFlight, order };
   }
 
-  it("runs a turn's two blocking Agent calls one at a time when the limit is 1", async () => {
+  it("overlaps a turn's two blocking Agent calls, charging one foreground slot when the limit is 1", async () => {
     const { maxInFlight, order } = await twoBlockingAgents({ maxConcurrentForeground: 1 });
 
-    expect(maxInFlight).toBe(1);
-    // Strictly serialized: the first child ends before the second begins.
+    // The cap does not serialize the batch: both children are in flight.
+    expect(maxInFlight).toBe(2);
     expect(order).toHaveLength(4);
-    expect(order[1]).toBe(order[0].replace("start:", "end:"));
+    expect(order.slice(0, 2).every(e => e.startsWith("start:"))).toBe(true);
 
-    // Serialization must not cost anyone their result — each call still returns
-    // its own agent's output to the parent.
+    // Each call still returns its own agent's output to the parent.
     const results = agentToolResults(run!.parentSession).join("\n");
     expect(results).toContain("ALPHA-RESULT");
     expect(results).toContain("BETA-RESULT");
 
-    // And the turn itself finished — the parent answered after both returned,
-    // rather than the second call being left parked on a slot nobody freed.
+    // And the turn itself finished after both returned.
     expect(run!.responseText).toContain("Both jobs are done.");
+
+    // Exactly one child was charged the foreground slot; the overflow ran on
+    // background capacity, so foreground occupancy never exceeded 1.
+    const manager = (globalThis as any)[Symbol.for("pi-subagents:manager")];
+    const ids = run!.parentSession.messages
+      .filter(m => m.role === "toolResult" && (m as { toolName?: string }).toolName === "Agent")
+      .map(m => (m as { details?: { agentId?: string } }).details?.agentId)
+      .filter((id): id is string => id !== undefined);
+    expect(ids).toHaveLength(2);
+    expect(ids.map(id => manager.getRecord(id)?.chargedPool).sort()).toEqual(["background", "foreground"]);
   });
 
   // The control. Without this, the assertion above could pass on a detector

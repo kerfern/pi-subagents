@@ -123,10 +123,9 @@ describe("team lifecycle through the real extension", () => {
     expect(peak).toBeLessThanOrEqual(cap);
   });
 
-  it("serializes foreground children when maxConcurrentForeground is 1", async () => {
+  it("overlaps foreground children while foreground occupancy stays at 1", async () => {
     const dir = projectDir({ maxConcurrentForeground: 1 });
     const markers = join(dir, "markers.log");
-
     run = await runPrintMode({
       prompt: "two blocking",
       cwd: dir,
@@ -148,7 +147,17 @@ describe("team lifecycle through the real extension", () => {
 
     const observed = readMarkers(markers);
     expect(observed.filter((m) => m.kind === "start")).toHaveLength(2);
-    expect(peakOverlap(observed)).toBe(1);
+    // Both children really overlapped: the overflow ran on background capacity.
+    expect(peakOverlap(observed)).toBe(2);
+
+    // ...while exactly one of the two was ever charged a foreground slot.
+    const manager = (globalThis as any)[Symbol.for("pi-subagents:manager")];
+    const ids = run!.parentSession.messages
+      .filter((m) => m.role === "toolResult" && (m as { toolName?: string }).toolName === "Agent")
+      .map((m) => (m as { details?: { agentId?: string } }).details?.agentId)
+      .filter((id): id is string => id !== undefined);
+    expect(ids).toHaveLength(2);
+    expect(ids.map((id) => manager.getRecord(id)?.chargedPool).sort()).toEqual(["background", "foreground"]);
   });
 
   it("cancels a child mid-bash: stop halts the model loop, in-flight bash completes", async () => {

@@ -75,6 +75,12 @@ const bg = (manager: AgentManager, prompt: string, options: any = {}) =>
 const recordFor = (manager: AgentManager, prompt: string) =>
   manager.listAgents().find(a => a.description === prompt)!;
 
+/** The two pool counters, otherwise only observable indirectly. */
+const poolCounts = (manager: AgentManager) => ({
+  foreground: (manager as any).runningForeground as number,
+  background: (manager as any).runningBackground as number,
+});
+
 describe("AgentManager.sendToBackground", () => {
   let manager: AgentManager;
   let onComplete: ReturnType<typeof vi.fn>;
@@ -139,22 +145,24 @@ describe("AgentManager.sendToBackground", () => {
   });
 
   it("also takes off the listener armed while it was QUEUED", async () => {
-    // A blocking spawn that waited for a foreground slot armed a parent
-    // listener at enqueue, and another at start. Leaving the first behind lets
-    // the caller's Esc kill a handed-off run.
+    // A blocking spawn that waited for a slot armed a parent listener at
+    // enqueue, and another at start. Leaving the first behind lets the
+    // caller's Esc kill a handed-off run.
     const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
+    manager = new AgentManager(onComplete, 1);
     manager.setMaxConcurrentForeground(1);
     const parent = new AbortController();
 
     const first = fg(manager, "holder");
-    await flush();
+    const bgHolder = bg(manager, "bg-holder");
     const queued = fg(manager, "queued", { signal: parent.signal });
     await flush();
     expect(recordFor(manager, "queued").status).toBe("queued");
 
-    resolvers.get("holder")!();
-    await first;
+    // Free background capacity: the queued call starts, still owning the
+    // listener armed at enqueue.
+    resolvers.get("bg-holder")!();
+    await bgHolder;
     await flush();
 
     const record = recordFor(manager, "queued");
@@ -167,6 +175,8 @@ describe("AgentManager.sendToBackground", () => {
 
     resolvers.get("queued")!();
     await queued;
+    resolvers.get("holder")!();
+    await first;
   });
 
   it("leaves a parent Esc BEFORE the handoff as a normal foreground stop", async () => {
@@ -284,14 +294,20 @@ describe("AgentManager.sendToBackground", () => {
 
   it("refuses a blocking spawn still waiting in the queue", async () => {
     const { resolvers } = controllableRuns();
-    manager = new AgentManager(onComplete);
+    manager = new AgentManager(onComplete, 1);
     manager.setMaxConcurrentForeground(1);
 
     const first = fg(manager, "holder");
+    const bgHolder = bg(manager, "bg-holder");
     const queued = fg(manager, "queued");
     await flush();
+    // Genuinely queued: both pools are saturated.
+    expect(recordFor(manager, "queued").status).toBe("queued");
     expect(manager.sendToBackground(recordFor(manager, "queued").id)).toBe(false);
 
+    resolvers.get("bg-holder")!();
+    await bgHolder;
+    await flush();
     resolvers.get("holder")!();
     await first;
     await flush();
@@ -299,45 +315,47 @@ describe("AgentManager.sendToBackground", () => {
     await queued;
   });
 
-  it("moves the run from the foreground pool to the background pool", async () => {
+  it("hands off an overflow blocking run already on background capacity", async () => {
     const { resolvers } = controllableRuns();
     manager = new AgentManager(onComplete, 1);
     manager.setMaxConcurrentForeground(1);
 
-    const handedOff = fg(manager, "handoff");
+    // "holder" takes the only foreground slot; "overflow" is still blocking
+    // and inline but is charged to background capacity.
+    const holder = fg(manager, "holder");
+    const overflowWait = fg(manager, "overflow");
     await flush();
-    const record = recordFor(manager, "handoff");
+    const overflow = recordFor(manager, "overflow");
+    expect(overflow.chargedPool).toBe("background");
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 1 });
 
-    // Both pools are now full: this run holds the only foreground slot, and a
-    // background spawn behind it must wait for the only background slot.
-    const blockedFg = fg(manager, "next-blocking");
-    bg(manager, "next-bg");
-    await flush();
-    expect(recordFor(manager, "next-blocking").status).toBe("queued");
-    expect(recordFor(manager, "next-bg").status).toBe("running");
+    const queuedBlocking = fg(manager, "queued-blocking");
     const laterBg = bg(manager, "later-bg");
     await flush();
+    expect(recordFor(manager, "queued-blocking").status).toBe("queued");
     expect(manager.getRecord(laterBg)?.status).toBe("queued");
 
-    expect(manager.sendToBackground(record.id)).toBe(true);
-    await flush();
+    expect(manager.sendToBackground(overflow.id)).toBe(true);
+    // The slot moves background -> background: charged once, released once.
+    expect(poolCounts(manager)).toEqual({ foreground: 1, background: 1 });
+    expect(overflow.isBackground).toBe(true);
+    expect(overflow.blocking).toBe(false);
+    expect(overflow.resultConsumed).toBe(false);
 
-    // Foreground slot released — the queued blocking spawn drains immediately.
-    expect(recordFor(manager, "next-blocking").status).toBe("running");
-    // ...and a background slot taken (over the limit), so `later-bg` still
-    // cannot start once the background agent that was running finishes.
-    resolvers.get("next-bg")!();
+    // Ordinary detached notification path, and the freed slot drains FIFO.
+    resolvers.get("overflow")!();
+    await overflowWait;
     await flush();
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(recordFor(manager, "queued-blocking").status).toBe("running");
     expect(manager.getRecord(laterBg)?.status).toBe("queued");
 
-    // Only when the handed-off run itself completes does that slot come back.
-    resolvers.get("handoff")!();
-    await handedOff;
+    resolvers.get("holder")!();
+    resolvers.get("queued-blocking")!();
+    await Promise.all([holder, queuedBlocking]);
     await flush();
     expect(manager.getRecord(laterBg)?.status).toBe("running");
-
-    resolvers.get("next-blocking")!();
-    await blockedFg;
+    resolvers.get("later-bg")!();
   });
 
   it("balances the counters when the run settles during the handoff", async () => {

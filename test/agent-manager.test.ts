@@ -1213,29 +1213,42 @@ describe("AgentManager — isolation: worktree fails loud, no silent fallback", 
     expect(vi.mocked(runAgent).mock.lastCall![3].cwd).toBeUndefined();
   });
 
-  it("a QUEUED foreground spawn rejects spawnAndWait too, not just the immediate one (#179)", async () => {
+  it("a QUEUED spawn rejects spawnAndWait too, not just the immediate one (#179)", async () => {
     // A queued start fails at drain time, when nobody awaits `startups`, so the
     // failure lands on the record. spawnAndWait must still throw it — otherwise
     // queue pressure decides whether the Agent tool call is marked failed.
+    // Blocking overflow queues on the background pool, so saturate that pool
+    // with a background holder to reach the queued path.
     const { createWorktree } = await import("../src/worktree.js");
     vi.mocked(createWorktree).mockResolvedValueOnce(undefined);
-    let resolveRun!: (v: unknown) => void;
+    const resolvers = new Map<string, () => void>();
     vi.mocked(runAgent).mockClear();
-    vi.mocked(runAgent).mockImplementationOnce(() => new Promise((res) => { resolveRun = res as (v: unknown) => void; }));
+    vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, prompt: any) =>
+      new Promise<any>((res) => {
+        resolvers.set(prompt as string, () => res({
+          responseText: "done", session: mockSession(), aborted: false, steered: false,
+        }));
+      }));
 
-    manager = new AgentManager();
+    manager = new AgentManager(undefined, 1); // one background slot
     manager.setMaxConcurrentForeground(1);
     const blocker = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "blocker", { description: "blocker" });
+    manager.spawn(mockPi, mockCtx, "general-purpose", "bg-holder", {
+      description: "bg-holder",
+      isBackground: true,
+    });
     const queued = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "test", {
       description: "test",
       isolation: "worktree",
     });
+    const queuedResult = expect(queued).rejects.toThrow(/isolation: "worktree"/);
     expect(manager.listAgents().find(r => r.description === "test")?.status).toBe("queued");
 
-    resolveRun({ responseText: "done", session: mockSession(), aborted: false, steered: false });
+    resolvers.get("bg-holder")!();
+    await queuedResult;
+    resolvers.get("blocker")!();
     await blocker;
-    await expect(queued).rejects.toThrow(/isolation: "worktree"/);
-    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(runAgent).toHaveBeenCalledTimes(2); // blocker + bg-holder, never test
   });
 
   it("keeps the concurrency slot accounting straight while the worktree is being created", async () => {
