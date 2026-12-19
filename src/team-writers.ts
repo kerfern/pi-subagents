@@ -22,6 +22,8 @@ export interface TeamWriter {
 
 export interface TeamPlan {
   gate: string[];
+  /** Optional dependency setup argv, approved with the gate and run in the integration tree. */
+  setup?: string[];
   writers: TeamWriter[];
 }
 
@@ -31,6 +33,8 @@ export interface WriterRun {
   branch?: string;
   baseSha?: string;
   worktreePath?: string;
+  /** Set only when cleanup deliberately kept a dirty worktree. */
+  retainedWorktreePath?: string;
   error?: string;
 }
 
@@ -53,9 +57,22 @@ export interface TeamDeps {
   signal?: AbortSignal;
 }
 
+/** What a refused run retains for each dispatched writer. */
+export interface WriterRecovery {
+  name: string;
+  status: string;
+  branch?: string;
+  baseSha?: string;
+  /** Verified tip of the retained branch, when it still resolves. */
+  tipSha?: string;
+  /** Worktree path, kept only when cleanup could not remove it safely. */
+  worktreePath?: string;
+  error?: string;
+}
+
 export type TeamResult =
   | { ok: true; branch: string; commit: string; merged: string[] }
-  | { ok: false; reason: string; detail: string };
+  | { ok: false; reason: string; detail: string; writers?: WriterRecovery[] };
 
 const MAX_WRITERS = 6;
 const MIN_WRITERS = 2;
@@ -67,6 +84,63 @@ const MIN_WRITERS = 2;
  * would refuse as "unclaimed change" and merge tool config into the repository.
  */
 const TOOL_METADATA_PREFIXES = [".serena/"];
+
+/** Gate commands that normally need installed dependencies in the tree. */
+const PACKAGE_MANAGERS = new Set(["npm", "npx", "pnpm", "yarn", "bun"]);
+const COMMAND_WRAPPERS = new Set(["rtk", "corepack", "env", "command"]);
+const LOCKFILES: Record<string, string> = {
+  "package-lock.json": "npm",
+  "npm-shrinkwrap.json": "npm",
+  "pnpm-lock.yaml": "pnpm",
+  "yarn.lock": "yarn",
+  "bun.lock": "bun",
+  "bun.lockb": "bun",
+};
+const NON_DEPENDENCY_SUBCOMMANDS = new Set([
+  "config", "help", "info", "login", "logout", "outdated", "pack", "prefix",
+  "publish", "search", "view", "whoami",
+]);
+const FORBIDDEN_SETUP_FLAGS = ["--prefix", "--global", "-g", "--location", "--dir", "--cwd", "--modules-folder"];
+
+function baseName(token: string): string {
+  return token.split("/").pop() ?? token;
+}
+
+/** Index of the real command after known wrappers such as `rtk` or `env`. */
+function commandIndex(argv: string[]): number {
+  let index = 0;
+  while (index < argv.length && COMMAND_WRAPPERS.has(baseName(argv[index]!))) index++;
+  return index;
+}
+
+function gateNeedsDependencies(gate: string[]): boolean {
+  const index = commandIndex(gate);
+  if (!PACKAGE_MANAGERS.has(baseName(gate[index] ?? ""))) return false;
+  const subcommand = gate.slice(index + 1).find((token) => !token.startsWith("-"));
+  return subcommand !== undefined && !NON_DEPENDENCY_SUBCOMMANDS.has(subcommand);
+}
+
+/** The setup argv must be a frozen install for the lockfile the base actually has. */
+function validateSetup(setup: string[], lockfile: string): string | undefined {
+  const manager = LOCKFILES[lockfile];
+  const index = commandIndex(setup);
+  const actual = baseName(setup[index] ?? "");
+  if (actual !== manager) {
+    return `setup uses "${actual || setup[0]}" but the pinned base has ${lockfile} (${manager})`;
+  }
+  const rest = setup.slice(index + 1);
+  const subcommand = rest.find((token) => !token.startsWith("-"));
+  const frozen = rest.includes("--frozen-lockfile") || rest.includes("--immutable");
+  const ok = manager === "npm" ? subcommand === "ci" : subcommand === "install" && frozen;
+  if (!ok) {
+    return manager === "npm"
+      ? "setup must run `npm ci` against the pinned lockfile"
+      : `setup must run \`${manager} install --frozen-lockfile\` against the pinned lockfile`;
+  }
+  const forbidden = setup.find((token) => FORBIDDEN_SETUP_FLAGS.includes(token));
+  if (forbidden) return `setup may not redirect the install with "${forbidden}"`;
+  return undefined;
+}
 
 function isToolMetadata(path: string): boolean {
   return TOOL_METADATA_PREFIXES.some((prefix) => path === prefix.slice(0, -1) || path.startsWith(prefix));
@@ -88,6 +162,7 @@ export function parseTeamManifest(text: string): TeamPlan {
     throw new Error("team manifest 'gate' must be a non-empty array of strings");
   }
   if (!Array.isArray(raw.writers)) throw new Error("team manifest 'writers' must be an array");
+  const setup = raw.setup === undefined ? undefined : parseArgv(raw.setup, "team manifest 'setup'");
   const writers = raw.writers.map((w, i) => parseWriter(w, i));
   if (writers.length < MIN_WRITERS || writers.length > MAX_WRITERS) {
     throw new Error(`team needs ${MIN_WRITERS}–${MAX_WRITERS} writers, got ${writers.length}`);
@@ -112,7 +187,14 @@ export function parseTeamManifest(text: string): TeamPlan {
       }
     }
   }
-  return { gate, writers };
+  return { gate, writers, ...(setup ? { setup } : {}) };
+}
+
+function parseArgv(value: unknown, what: string): string[] {
+  if (!Array.isArray(value) || value.length === 0 || !value.every((v) => typeof v === "string" && v.length > 0)) {
+    throw new Error(`${what} must be a non-empty array of strings`);
+  }
+  return value;
 }
 
 function parseWriter(w: unknown, i: number): TeamWriter {
@@ -237,59 +319,106 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
 
   const pre = aborted("dispatch");
   if (pre) return pre;
+
+  // A package-manager gate cannot run in a bare integration worktree. Refuse
+  // before spending writer turns unless the manifest declares how to install
+  // dependencies from the pinned base's lockfile.
+  let preflightBase: string | undefined;
+  let preflightLockfile: string | undefined;
+  if (gateNeedsDependencies(plan.gate)) {
+    let base: string;
+    try {
+      base = await git(["rev-parse", "HEAD"], deps.cwd);
+    } catch (err) {
+      return fail("base-unresolved", `cannot resolve the base commit before dispatch: ${(err as Error).message}`);
+    }
+    let rootFiles: string[];
+    try {
+      rootFiles = (await git(["ls-tree", "--name-only", base, "--", "."], deps.cwd)).split("\n").filter(Boolean);
+    } catch (err) {
+      return fail("base-unresolved", `cannot inspect the base tree before dispatch: ${(err as Error).message}`);
+    }
+    const lockfile = Object.keys(LOCKFILES).find((name) => rootFiles.includes(name));
+    if (!plan.setup) {
+      return fail("gate-dependencies-unconfigured",
+        `gate uses a package manager but the manifest declares no 'setup' argv` +
+          (lockfile ? ` (base has ${lockfile})` : "") +
+          "; add an explicitly approved lockfile-based setup, or the gate cannot run in the integration tree");
+    }
+    if (!lockfile) {
+      return fail("gate-dependencies-unverifiable",
+        "gate uses a package manager and the manifest declares 'setup', but the pinned base has no supported lockfile");
+    }
+    const setupError = validateSetup(plan.setup, lockfile);
+    if (setupError) return fail("gate-dependencies-unapproved", setupError);
+    preflightBase = base;
+    preflightLockfile = lockfile;
+  }
+
   const runs = await Promise.all(plan.writers.map((w) => deps.dispatch(w).catch((err: unknown): WriterRun => ({
     status: "error",
     error: err instanceof Error ? err.message : String(err),
   }))));
 
+  let recovery: WriterRecovery[] | undefined;
+  const refuse = async (reason: string, detail: string): Promise<TeamResult> => {
+    recovery ??= await buildRecovery(git, deps.cwd, plan, runs);
+    return fail(reason, detail, recovery);
+  };
+
   // Verify every settled writer before any merge.
   const shas: string[] = [];
-  const pre2 = aborted("claim check");
-  if (pre2) return pre2;
+  if (deps.signal?.aborted) return await refuse("aborted", "team run aborted before claim check");
   for (let i = 0; i < plan.writers.length; i++) {
     const writer = plan.writers[i]!;
     const run = runs[i]!;
     if (run.status !== "completed") {
-      return fail("writer-not-done", `writer "${writer.name}" finished with status "${run.status}"${run.error ? `: ${run.error}` : ""}`);
+      return refuse("writer-not-done", `writer "${writer.name}" finished with status "${run.status}"${run.error ? `: ${run.error}` : ""}`);
     }
     if (!run.branch || !run.baseSha) {
-      return fail("writer-no-changes", `writer "${writer.name}" changed nothing (no branch produced)`);
+      return refuse("writer-no-changes", `writer "${writer.name}" changed nothing (no branch produced)`);
     }
     if (!run.worktreePath) {
-      return fail("no-worktree", `writer "${writer.name}" has no isolated worktree; refusing to merge its branch`);
+      return refuse("no-worktree", `writer "${writer.name}" has no isolated worktree; refusing to merge its branch`);
+    }
+    if (run.retainedWorktreePath) {
+      return refuse("writer-dirty-worktree",
+        `writer "${writer.name}" has uncommitted work retained at ${run.retainedWorktreePath}; refusing to merge incomplete work`);
     }
     let changed: string[];
     try {
       changed = (await git(["diff", "--name-only", "--no-renames", "-z", `${run.baseSha}..${run.branch}`], deps.cwd))
         .split("\0").map((s) => s.trim()).filter(Boolean);
     } catch (err) {
-      return fail("diff-failed", `writer "${writer.name}": ${(err as Error).message}`);
+      return refuse("diff-failed", `writer "${writer.name}": ${(err as Error).message}`);
     }
     const owned = changed.filter((path) => !isToolMetadata(path));
     if (owned.length === 0) {
-      return fail("writer-no-changes", `writer "${writer.name}" changed nothing`);
+      return refuse("writer-no-changes", `writer "${writer.name}" changed nothing`);
     }
     const outside = owned.filter((p) => !writer.files.some((g) => globMatchesPath(g, p)));
     if (outside.length > 0) {
-      return fail("unclaimed-change",
+      return refuse("unclaimed-change",
         `writer "${writer.name}" changed path(s) outside its claims: ${outside.join(", ")}`);
     }
     // Pin the verified commit: a branch moving after this point cannot change what is merged.
     try {
       shas.push(await git(["rev-parse", `${run.branch}^{commit}`], deps.cwd));
     } catch (err) {
-      return fail("diff-failed", `writer "${writer.name}" branch "${run.branch}" did not resolve: ${(err as Error).message}`);
+      return refuse("diff-failed", `writer "${writer.name}" branch "${run.branch}" did not resolve: ${(err as Error).message}`);
     }
   }
 
   const settled = plan.writers.map((writer, i) => ({ writer, run: runs[i]! }));
   const baseSha = settled[0]!.run.baseSha!;
   if (settled.some((s) => s.run.baseSha !== baseSha)) {
-    return fail("base-mismatch", "writers were created from different base SHAs");
+    return refuse("base-mismatch", "writers were created from different base SHAs");
+  }
+  if (preflightBase && baseSha !== preflightBase) {
+    return refuse("base-mismatch", `writers were created from ${baseSha}, but dependency preflight inspected ${preflightBase}`);
   }
 
-  const pre3 = aborted("integration");
-  if (pre3) return pre3;
+  if (deps.signal?.aborted) return await refuse("aborted", "team run aborted before integration");
   // Serial integration into a fresh worktree at the shared base SHA.
   const integBranch = `pi-team-${Date.now().toString(36)}`;
   const integDir = mkdtempSync(join(tmpdir(), "pi-team-"));
@@ -297,7 +426,7 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
   try {
     await git(["worktree", "add", "-b", integBranch, integDir, baseSha], deps.cwd);
   } catch (err) {
-    return fail("integration-setup", (err as Error).message);
+    return refuse("integration-setup", (err as Error).message);
   }
 
   const merged: string[] = [];
@@ -307,7 +436,7 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
       const sha = shas[i]!;
       if (deps.signal?.aborted) {
         return await abandon(git, deps.cwd, integDir, integBranch,
-          fail("aborted", `team run aborted before merge of "${writer.name}"`));
+          await refuse("aborted", `team run aborted before merge of "${writer.name}"`));
       }
       try {
         await git(["merge", "--squash", sha], integDir);
@@ -317,7 +446,7 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
         await git(["reset", "--hard", "HEAD"], integDir).catch(() => undefined);
         await git(["clean", "-fd"], integDir).catch(() => undefined);
         return await abandon(git, deps.cwd, integDir, integBranch,
-          fail("merge-conflict",
+          await refuse("merge-conflict",
             `writer "${writer.name}" conflicts in ${conflicts.length ? conflicts.join(", ") : "(unknown paths)"}: ${(err as Error).message}`));
       }
       // Squash-merge stages the branch's metadata too; unstage and remove it so
@@ -332,7 +461,7 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
         const status = await git(["status", "--porcelain"], integDir).catch(() => "x");
         if (status.trim() !== "") {
           return await abandon(git, deps.cwd, integDir, integBranch,
-            fail("commit-failed", `writer "${writer.name}": ${(err as Error).message}`));
+            await refuse("commit-failed", `writer "${writer.name}": ${(err as Error).message}`));
         }
         // Nothing staged (identical content): skip this writer, not a failure.
       }
@@ -340,14 +469,32 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
 
     if (deps.signal?.aborted) {
       return await abandon(git, deps.cwd, integDir, integBranch,
-        fail("aborted", "team run aborted before gate"));
+        await refuse("aborted", "team run aborted before gate"));
     }
+    if (plan.setup) {
+      if (preflightLockfile) {
+        const changedInputs = (await git(
+          ["diff", "--name-only", baseSha, "--", preflightLockfile, "package.json"], integDir,
+        )).split("\n").filter(Boolean);
+        if (changedInputs.length > 0) {
+          return await refuse("gate-dependencies-changed",
+            `dependency inputs changed after preflight: ${changedInputs.join(", ")}; re-approve the setup argv`);
+        }
+      }
+      const setupRes = await exec(plan.setup, integDir, { signal: deps.signal });
+      if (setupRes.code !== 0) {
+        const tail = setupRes.output.split("\n").slice(-30).join("\n");
+        await removeCleanWorktree(git, deps.cwd, integDir);
+        return refuse("gate-setup-failed", `dependency setup exited ${setupRes.code}; tail:\n${tail}`);
+      }
+    }
+
     const gateRes = await exec(plan.gate, integDir, { signal: deps.signal });
     if (gateRes.code !== 0) {
       const tail = gateRes.output.split("\n").slice(-30).join("\n");
       // Keep the integration branch for inspection; remove only a clean worktree.
       await removeCleanWorktree(git, deps.cwd, integDir);
-      return fail("gate-failed", `gate exited ${gateRes.code}; tail:\n${tail}`);
+      return refuse("gate-failed", `gate exited ${gateRes.code}; tail:\n${tail}`);
     }
 
     const commit = await git(["rev-parse", "HEAD"], integDir);
@@ -355,12 +502,31 @@ export async function runTeam(deps: TeamDeps, plan: TeamPlan): Promise<TeamResul
     return { ok: true, branch: integBranch, commit, merged };
   } catch (err) {
     return await abandon(git, deps.cwd, integDir, integBranch,
-      fail("integration-error", (err as Error).message));
+      await refuse("integration-error", (err as Error).message));
   }
 }
 
-function fail(reason: string, detail: string): TeamResult {
-  return { ok: false, reason, detail };
+function fail(reason: string, detail: string, writers?: WriterRecovery[]): TeamResult {
+  return { ok: false, reason, detail, ...(writers ? { writers } : {}) };
+}
+
+/** Capture every settled writer's retained refs before returning a refusal. */
+async function buildRecovery(git: GitFn, cwd: string, plan: TeamPlan, runs: WriterRun[]): Promise<WriterRecovery[]> {
+  return Promise.all(plan.writers.map(async (writer, i) => {
+    const run = runs[i]!;
+    const entry: WriterRecovery = {
+      name: writer.name,
+      status: run.status,
+      ...(run.branch ? { branch: run.branch } : {}),
+      ...(run.baseSha ? { baseSha: run.baseSha } : {}),
+      ...(run.retainedWorktreePath ? { worktreePath: run.retainedWorktreePath } : {}),
+      ...(run.error ? { error: run.error } : {}),
+    };
+    if (run.branch) {
+      try { entry.tipSha = await git(["rev-parse", `${run.branch}^{commit}`], cwd); } catch { /* branch gone */ }
+    }
+    return entry;
+  }));
 }
 
 async function listConflicts(git: GitFn, dir: string): Promise<string[]> {

@@ -619,6 +619,7 @@ first unless `teamPolicy.autoApprove: true` is declared.
 ```json
 {
   "gate": ["npm", "test"],
+  "setup": ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
   "writers": [
     { "name": "add", "agent": "worker", "prompt": "Make lib/add.mjs pass its test.", "files": ["lib/add.mjs"] },
     { "name": "slug", "agent": "worker", "prompt": "Make lib/slugify.mjs pass its test.", "files": ["lib/slugify.mjs"] }
@@ -626,8 +627,15 @@ first unless `teamPolicy.autoApprove: true` is declared.
 }
 ```
 
+A gate that invokes a package manager needs `setup`: an operator-approved argv that
+installs from the pinned base's lockfile inside the integration tree. Without it (or
+when the base has no supported lockfile) the team is refused before dispatch; with it,
+the setup runs in the throwaway tree before the gate. Never point `setup` at the
+operator checkout or its `node_modules`.
+
 Refused before anything starts when: the manifest is invalid, claims overlap, the path
-escapes the project, worktree isolation is off, or (without `autoApprove`) the
+escapes the project, worktree isolation is off, a package-manager gate lacks usable
+dependency setup, or (without `autoApprove`) the
 operator declines the confirmation, which shows the gate argv and every claimed file —
 the gate runs with host permissions on writer-edited code. Writer errors, a drifting base SHA, a diff
 outside the claims, a merge conflict or a failing gate refuse the whole team; nothing
