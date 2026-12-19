@@ -126,7 +126,7 @@ describe("Team tool", () => {
     vi.mocked(runTeam).mockResolvedValue({ ok: true, branch: "team/x", commit: "abc123", merged: ["a", "b"] });
     const result = await callTeam(ctx, "team.json");
     expect(ctx.ui.confirm).toHaveBeenCalledTimes(1);
-    expect(ctx.ui.confirm.mock.calls[0][1]).toContain("node --version");
+    expect(ctx.ui.confirm.mock.calls[0][1]).toContain('["node","--version"]');
     expect(ctx.ui.confirm.mock.calls[0][1]).toContain("lib/a.mjs");
     expect(runTeam).toHaveBeenCalledTimes(1);
     expect(result.content[0].text).toContain("team ok: 2 writers");
@@ -142,6 +142,11 @@ describe("Team tool", () => {
     vi.mocked(runTeam).mockResolvedValue({ ok: true, branch: "team/y", commit: "def456", merged: ["a", "b"] });
     const result = await callTeam(ctx, "team.json");
     expect(ctx.ui.confirm).not.toHaveBeenCalled();
+    const notice = vi.mocked(ctx.ui.notify).mock.calls[0]![0] as string;
+    expect(notice).toContain("auto-approved by teamPolicy.autoApprove=true");
+    expect(notice).toContain("gate argv");
+    expect(notice).toContain("host permissions");
+    expect(notice).toContain("a (worker): lib/a.mjs");
     expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("auto-approved by teamPolicy"), "warning");
     expect(runTeam).toHaveBeenCalledTimes(1);
     expect(result.content[0].text).toContain("team ok: 2 writers");

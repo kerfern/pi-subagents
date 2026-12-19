@@ -95,6 +95,13 @@ describe("parseTeamManifest overlap", () => {
     });
     expect(() => parseTeamManifest(body)).toThrow(/may not use the reviewer role/);
   });
+  it("accepts an optional setup argv and rejects a malformed one", () => {
+    const base = JSON.parse(mk(["src/api/**"], ["src/web/**"]));
+    expect(parseTeamManifest(JSON.stringify({ ...base, setup: ["npm", "ci"] })).setup).toEqual(["npm", "ci"]);
+    expect(() => parseTeamManifest(JSON.stringify({ ...base, setup: [] }))).toThrow(/setup/);
+    expect(() => parseTeamManifest(JSON.stringify({ ...base, setup: ["npm", 1] }))).toThrow(/setup/);
+  });
+
   it("rejects non-repo-relative and bad team sizes", () => {
     expect(() => parseTeamManifest(mk(["/abs/x"], ["src/web/**"]))).toThrow(/repo-relative/);
     expect(() => parseTeamManifest(JSON.stringify({ gate: ["x"], writers: [{ name: "a", agent: "i", prompt: "p", files: ["a"] }] }))).toThrow(/2–6 writers/);
@@ -228,11 +235,12 @@ describe("runTeam hardening (injected git)", () => {
     ...extra,
   });
   /** Fake git: records argv; diff returns per-branch NUL-joined paths; rev-parse resolves a branch. */
-  function fakeGit(opts: { diff?: Record<string, string>; resolved?: Record<string, string> } = {}) {
+  function fakeGit(opts: { diff?: Record<string, string>; resolved?: Record<string, string>; rootFiles?: string[]; changedInputs?: string } = {}) {
     const calls: { args: string[]; cwd: string }[] = [];
     const git = async (args: string[], cwd: string): Promise<string> => {
       calls.push({ args, cwd });
       if (args[0] === "diff" && args.includes("--name-only") && !args.includes("--diff-filter=U")) {
+        if (args.includes("--")) return opts.changedInputs ?? "";
         const range = args[args.length - 1]!;
         const branch = range.split("..")[1]!;
         return opts.diff?.[branch] ?? (branch === "pi-agent-web" ? "src/web/ok.ts" : "src/api/ok.ts");
@@ -242,6 +250,8 @@ describe("runTeam hardening (injected git)", () => {
         return opts.resolved?.[branch] ?? `SHA-${branch}`;
       }
       if (args[0] === "merge" && args[1] === "--squash") return "";
+      if (args[0] === "ls-tree") return (opts.rootFiles ?? []).join("\n");
+      if (args[0] === "rev-parse" && args[1] === "HEAD" && cwd === "/repo") return "BASE";
       if (args[0] === "rev-parse") return "HEAD-SHA";
       if (args[0] === "status") return "";
       if (args[0] === "log") return "Dev <d@x>";
@@ -380,5 +390,138 @@ describe("runTeam hardening (injected git)", () => {
       exec: async (_argv, _cwd, opts) => { seen = opts?.signal; return { code: 0, output: "" }; },
     }, twoWriters());
     expect(seen).toBe(ctrl.signal);
+  });
+
+  it("refuses a package-manager gate without setup before dispatching anyone", async () => {
+    const { git } = fakeGit({ rootFiles: ["package-lock.json"] });
+    let dispatched = 0;
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => { dispatched++; return okRun(w.name); },
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, { ...twoWriters(), gate: ["npm", "run", "test"] });
+    expect(res).toMatchObject({ ok: false, reason: "gate-dependencies-unconfigured" });
+    if (res.ok) return;
+    expect(res.detail).toContain("package-lock.json");
+    expect(dispatched).toBe(0);
+  });
+
+  it("runs the approved setup argv in the integration tree before the gate", async () => {
+    const { git } = fakeGit({ rootFiles: ["package-lock.json"] });
+    const seen: string[][] = [];
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => okRun(w.name),
+      git,
+      exec: async (argv) => { seen.push(argv); return { code: 0, output: "" }; },
+    }, { ...twoWriters(), gate: ["npm", "run", "test"], setup: ["npm", "ci", "--ignore-scripts"] });
+    expect(res).toMatchObject({ ok: true });
+    expect(seen).toEqual([["npm", "ci", "--ignore-scripts"], ["npm", "run", "test"]]);
+  });
+
+  it("refuses when dependency setup fails and does not run the gate", async () => {
+    const { git } = fakeGit({ rootFiles: ["package-lock.json"] });
+    const seen: string[][] = [];
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => okRun(w.name),
+      git,
+      exec: async (argv) => {
+        seen.push(argv);
+        return argv[0] === "npm" && argv[1] === "ci" ? { code: 7, output: "install failed" } : { code: 0, output: "" };
+      },
+    }, { ...twoWriters(), gate: ["npm", "run", "test"], setup: ["npm", "ci"] });
+    expect(res).toMatchObject({ ok: false, reason: "gate-setup-failed" });
+    expect(seen).toEqual([["npm", "ci"]]);
+  });
+
+  it("refuses a setup argv that does not match the pinned lockfile", async () => {
+    const { git } = fakeGit({ rootFiles: ["yarn.lock"] });
+    let dispatched = 0;
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => { dispatched++; return okRun(w.name); },
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, { ...twoWriters(), gate: ["npm", "run", "test"], setup: ["npm", "ci"] });
+    expect(res).toMatchObject({ ok: false, reason: "gate-dependencies-unapproved" });
+    if (res.ok) return;
+    expect(res.detail).toContain("yarn.lock");
+    expect(dispatched).toBe(0);
+  });
+
+  it("detects a package-manager gate behind flags and a wrapper", async () => {
+    const { git } = fakeGit({ rootFiles: ["package-lock.json"] });
+    let dispatched = 0;
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => { dispatched++; return okRun(w.name); },
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, { ...twoWriters(), gate: ["rtk", "npm", "--silent", "test"] });
+    expect(res).toMatchObject({ ok: false, reason: "gate-dependencies-unconfigured" });
+    expect(dispatched).toBe(0);
+  });
+
+  it("does not treat a package-manager word inside a script argument as the gate", async () => {
+    const { git } = fakeGit();
+    let dispatched = 0;
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => { dispatched++; return okRun(w.name); },
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, { ...twoWriters(), gate: ["node", "script.js", "npm", "test"] });
+    expect(res).toMatchObject({ ok: true });
+    expect(dispatched).toBe(2);
+  });
+
+  it("refuses when a writer changes dependency inputs after preflight", async () => {
+    const { git } = fakeGit({ rootFiles: ["package-lock.json"], changedInputs: "package-lock.json" });
+    let gateCalled = false;
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => okRun(w.name),
+      git,
+      exec: async () => { gateCalled = true; return { code: 0, output: "" }; },
+    }, { ...twoWriters(), gate: ["npm", "run", "test"], setup: ["npm", "ci"] });
+    expect(res).toMatchObject({ ok: false, reason: "gate-dependencies-changed" });
+    expect(gateCalled).toBe(false);
+  });
+
+  it("refuses a completed writer that retained a dirty worktree", async () => {
+    const { git } = fakeGit();
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => (w.name === "api"
+        ? okRun(w.name, { retainedWorktreePath: "/tmp/pi-agent-api-kept" })
+        : okRun(w.name)),
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, twoWriters());
+    expect(res).toMatchObject({ ok: false, reason: "writer-dirty-worktree" });
+    if (res.ok) return;
+    expect(res.writers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "api", worktreePath: "/tmp/pi-agent-api-kept" }),
+    ]));
+  });
+
+  it("returns retained writer refs when a writer is not done", async () => {
+    const { git } = fakeGit({ resolved: { "pi-agent-web": "SHA-WEB" } });
+    const res = await runTeam({
+      cwd: "/repo",
+      dispatch: async (w) => (w.name === "api"
+        ? { status: "error", error: "turn limit" }
+        : okRun(w.name)),
+      git,
+      exec: async () => ({ code: 0, output: "" }),
+    }, twoWriters());
+    expect(res).toMatchObject({ ok: false, reason: "writer-not-done" });
+    if (res.ok) return;
+    expect(res.writers).toEqual([
+      expect.objectContaining({ name: "api", status: "error", error: "turn limit" }),
+      expect.objectContaining({ name: "web", status: "completed", branch: "pi-agent-web", baseSha: "BASE", tipSha: "SHA-WEB" }),
+    ]);
   });
 });

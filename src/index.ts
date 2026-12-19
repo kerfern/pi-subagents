@@ -4856,6 +4856,7 @@ Terse command-style prompts produce shallow, generic work.
         branch: rec?.worktreeResult?.branch,
         baseSha: rec?.worktree?.baseSha,
         worktreePath: rec?.worktree?.path,
+        retainedWorktreePath: rec?.worktreeResult?.path,
         error: rec?.error,
       };
     };
@@ -4884,18 +4885,23 @@ Terse command-style prompts produce shallow, generic work.
     // A declared policy may remove the checkpoint. It cannot remove the caps,
     // the claim checks, isolation, or the never-touch-the-checkout rule.
     const declaredPolicy = manager.getTeamPolicy();
+    const claims = plan.writers.map((w) => `${w.name} (${w.agent}): ${w.files.join(", ")}`).join("; ");
+    const argv = `gate argv: ${JSON.stringify(plan.gate)}` +
+      (plan.setup ? `; setup argv: ${JSON.stringify(plan.setup)}` : "");
+    const hostWarning = "WARNING: the gate executes writer-edited code with host permissions in a throwaway worktree.";
     if (declaredPolicy !== false && declaredPolicy.autoApprove === true) {
       ctx.ui.notify(
-        `team auto-approved by teamPolicy: ${plan.writers.length} writers, gate: ${plan.gate.join(" ")}`,
+        `team auto-approved by teamPolicy.autoApprove=true: ${plan.writers.length} writers; ` +
+          `claims: ${claims}; ${argv}. ${hostWarning}`,
         "warning",
       );
       return true;
     }
     return ctx.ui.confirm(
       "Run this team?",
-      `${plan.writers.length} writers, gate: ${plan.gate.join(" ")}\n` +
+      `${plan.writers.length} writers; ${argv}\n` +
         plan.writers.map((w) => `  - ${w.name} (${w.agent}): ${w.files.join(", ")}`).join("\n") +
-        "\n\nWriters run in isolated worktrees; the gate runs on the merged result in a throwaway tree.",
+        `\n\nWriters run in isolated worktrees; the gate runs on the merged result in a throwaway tree.\n${hostWarning}`,
     );
   };
 

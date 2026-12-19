@@ -169,14 +169,32 @@ export async function cleanupWorktree(
     // Remove the worktree (branch persists in main repo)
     await removeWorktree(pi, cwd, worktree.path);
 
-    return {
-      hasChanges: true,
-      branch: worktree.branch,
-      path: worktree.path,
-    };
+    return { hasChanges: true, branch: worktree.branch };
   } catch {
-    // Best effort cleanup on error
-    try { await removeWorktree(pi, cwd, worktree.path); } catch { /* ignore */ }
+    // Never destroy uncommitted work to report a tidy "no changes": if the
+    // tree is dirty, keep it, try to point a branch at HEAD, and report the
+    // path so the caller can recover or continue from it.
+    try {
+      const status = await git(pi, worktree.path, ["status", "--porcelain"], 10000);
+      if (status) {
+        let branchName = worktree.branch;
+        try {
+          await git(pi, worktree.path, ["branch", branchName], 5000);
+        } catch {
+          branchName = `${worktree.branch}-${Date.now()}`;
+          await git(pi, worktree.path, ["branch", branchName], 5000).catch(() => undefined);
+        }
+        const branch = await git(pi, worktree.path, ["branch", "--list", branchName], 5000)
+          .then((out) => (out.trim() ? branchName : undefined))
+          .catch(() => undefined);
+        return { hasChanges: true, ...(branch ? { branch } : {}), path: worktree.path };
+      }
+      await removeWorktree(pi, cwd, worktree.path);
+    } catch {
+      // Cannot inspect or remove it: keep the tree and report it rather than
+      // claim the agent changed nothing.
+      return { hasChanges: true, path: worktree.path };
+    }
     return { hasChanges: false };
   }
 }
