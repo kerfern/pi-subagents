@@ -18,8 +18,8 @@ import type { ThinkingLevel } from "./types.js";
  */
 export const NO_FALLBACK = "none";
 
-export const DEFAULT_SUBAGENT_MODEL = "openai-codex/gpt-6-luna";
-export const DEFAULT_REVIEWER_MODEL = "openai-codex/gpt-6.2-sol";
+export const DEFAULT_SUBAGENT_MODEL = "opencode-go/subq-savant-1.4-free";
+export const DEFAULT_REVIEWER_MODEL = "openai-codex/gpt-6.3-astra";
 /** `off` is pi's extended level beyond pi-ai's `ThinkingLevel`; the session accepts it. */
 const DEFAULT_SUBAGENT_THINKING = "off" as ThinkingLevel;
 const DEFAULT_REVIEWER_THINKING: ThinkingLevel = "xhigh";

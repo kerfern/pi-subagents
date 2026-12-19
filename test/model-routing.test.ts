@@ -96,17 +96,17 @@ describe("restore + migration", () => {
     expect(state.migratedFrom).toBe(LEGACY_ROUTING_STATE_TYPE);
   });
 
-  it("routes reviewer, Plan, and advisor to Sol/xhigh; ordinary agents use Luna/off", () => {
+  it("routes reviewer, Plan, and advisor to Astra/xhigh; ordinary agents use the shared route/off", () => {
     const state = restoreRoutingState([], [
-      { provider: "openai-codex", id: "gpt-6.2-sol" },
-      { provider: "openai-codex", id: "gpt-6-luna" },
+      { provider: "openai-codex", id: "gpt-6.3-astra" },
+      { provider: "opencode-go", id: "subq-savant-1.4-free" },
     ]);
     for (const role of ["reviewer", "Plan", "advisor"]) {
-      expect(modelForSubagent(state, role)).toBe("openai-codex/gpt-6.2-sol");
+      expect(modelForSubagent(state, role)).toBe("openai-codex/gpt-6.3-astra");
       expect(thinkingForSubagent(state, role)).toBe("xhigh");
     }
     for (const role of ["worker", "Explore", "implementer", "custom-role"]) {
-      expect(modelForSubagent(state, role)).toBe("openai-codex/gpt-6-luna");
+      expect(modelForSubagent(state, role)).toBe("opencode-go/subq-savant-1.4-free");
       expect(thinkingForSubagent(state, role)).toBe("off");
     }
   });

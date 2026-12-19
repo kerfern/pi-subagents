@@ -56,7 +56,7 @@ describe("provider pool rotation on a real child 401", () => {
     writeFileSync(
       join(cwd, ".pi", "subagents.json"),
       JSON.stringify({
-        providerPool: { strategy: "fill_first", members: ["openai-codex", "github-copilot"] },
+        providerPool: { strategy: "fill_first", members: ["opencode-go", "github-copilot"] },
         fallbackModel: "none",
       }),
     );
@@ -84,8 +84,8 @@ describe("provider pool rotation on a real child 401", () => {
       eventBus: bus,
       cwd,
       prompt: "Delegate.",
-      primaryProvider: "openai-codex",
-      primaryModelId: "gpt-6-luna",
+      primaryProvider: "opencode-go",
+      primaryModelId: "subq-savant-1.4-free",
       extraProviderSeats: ["github-copilot"],
       beforeRun: () => {
         // vitest.config disables routing process-wide; this suite needs it live.
@@ -116,10 +116,10 @@ describe("provider pool rotation on a real child 401", () => {
     } | undefined);
     const attempts = record?.providerRoute?.attempts;
     expect(attempts?.map((a) => [a.key, a.leg, a.outcome])).toEqual([
-      ["openai-codex/gpt-6-luna", "pool", "provider-error"],
-      ["github-copilot/gpt-6-luna", "pool", "success"],
+      ["opencode-go/subq-savant-1.4-free", "pool", "provider-error"],
+      ["github-copilot/subq-savant-1.4-free", "pool", "success"],
     ]);
-    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot/gpt-6-luna");
+    expect(record?.providerRoute?.servedModelKey).toBe("github-copilot/subq-savant-1.4-free");
 
     // Two sessions, and the first is disposed strictly before the second is announced.
     const created = lifecycle.filter(entry => entry.startsWith("created:"));
