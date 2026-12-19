@@ -312,10 +312,10 @@ describe("the Agent tool under a live route", () => {
       undefined,
       agentCtx([
         FAUX,
-        { provider: "openai-codex", id: "gpt-6.2-sol" },
+        { provider: "openai-codex", id: "gpt-6.3-astra" },
         // The shipped shared default must be served, or the refusal under test
         // would be "routing unavailable" rather than the override conflict.
-        { provider: "openai-codex", id: "gpt-6-luna" },
+        { provider: "opencode-go", id: "subq-savant-1.4-free" },
       ]),
     )).rejects.toThrow(/override/i);
   });
@@ -403,7 +403,7 @@ describe("routing restore on session start", () => {
 
     expect(statuses.at(-1)).toEqual({
       key: ROUTING_KEY,
-      text: "🧿: openai-codex/gpt-6.2-sol (xhigh) | 👷🏻‍♂️: openai-codex/gpt-6-luna (off)",
+      text: "🧿: openai-codex/gpt-6.3-astra (xhigh) | 👷🏻‍♂️: opencode-go/subq-savant-1.4-free (off)",
     });
     expect(notes.some(note => note.level === "warning" && note.text.includes("gone/x"))).toBe(true);
   });
