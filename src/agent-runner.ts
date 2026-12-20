@@ -12,6 +12,7 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   createCodemodeExtension,
+  createEventBus,
   createMcpExtension,
   createToolSearchExtension,
   DefaultResourceLoader,
@@ -40,6 +41,7 @@ import {
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
+import { requestSerenaReadiness } from "./serena-readiness.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import type { SubagentType, ThinkingLevel } from "./types.js";
@@ -596,6 +598,13 @@ export interface RunOptions {
    */
   worktreeBase?: string;
   /**
+   * When set, a child that loaded the Serena extension must answer a bounded
+   * readiness probe before its first prompt: the project activates and every
+   * listed file yields a symbol overview. Uses a child-local event bus only;
+   * no second Serena backend is started.
+   */
+  serenaReadiness?: { probes: string[]; timeoutMs?: number };
+  /**
    * Where .pi config is discovered (project extensions, skills, pi settings,
    * agent memory). Default: same as the working directory. The manager sets
    * this to the parent session's cwd when `SpawnOptions.cwd` points the
@@ -1136,8 +1145,12 @@ export async function runAgent(
         });
   const nestedCallGate: NestedCallGate = {};
 
+  // Child-local bus: the child's extensions (Serena) report readiness here
+  // without leaking events onto the parent session's bus.
+  const childEventBus = options.serenaReadiness ? createEventBus() : undefined;
   const loader = new DefaultResourceLoader({
     settingsManager,
+    ...(childEventBus ? { eventBus: childEventBus } : {}),
     // pi's CLI hands its built-in extensions to the loader it builds; this one starts
     // with none. Forwarded as `builtin:` resources they load as in the main session —
     // default-on, disabled by `-builtin:<name>` in settings — and the per-agent
@@ -1493,6 +1506,22 @@ export async function runAgent(
       });
     },
   });
+
+  // Readiness gate: session_start handlers (Serena's activation) have run by
+  // now, but `bound` is still false, so a failure is torn down by the finally
+  // below instead of leaving an owned-but-unannounced session behind.
+  if (options.serenaReadiness && childEventBus) {
+    const serenaLoaded = loader
+      .getExtensions()
+      .extensions.some((extension) => extensionCanonicalNames(extension.path).includes("pi-serena-tools"));
+    if (serenaLoaded) {
+      await requestSerenaReadiness(childEventBus, {
+        projectRoot: effectiveCwd,
+        probes: options.serenaReadiness.probes,
+        timeoutMs: options.serenaReadiness.timeoutMs ?? 60_000,
+      });
+    }
+  }
   bound = true;
 
   // `bound` only after a successful bind — it is the signal that lets a listener

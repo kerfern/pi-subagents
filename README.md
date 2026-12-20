@@ -932,6 +932,23 @@ With both files, `architect` uses `long` and every other subagent uses `short`.
 
 **Worktree isolation** (`worktreeIsolation`, default `true`): whether `isolation: "worktree"` may create a worktree at all. Toggle via `/agents → Settings → Worktree isolation`, or set `false` in `subagents.json` on a repo where a copy costs too much time or disk. Off, the `Agent` tool's `isolation` parameter is dropped from the schema entirely and the bullet describing it leaves the tool description with it — nothing to pass, and no context spent describing it — and worktrees are refused on every other path too (agent files, scheduled jobs, cross-extension RPC). The `/agents` agent-file generator stops offering the `isolation:` frontmatter field too, so a generated agent can't bake in a request that would be refused. A requested worktree is downgraded to a normal run rather than failing the call, since declining one is the point; there is deliberately no note on the result, which is exactly why the prose has to go when the parameter does. The refusal applies immediately; the parameter and its prose appear or disappear on the next pi session. See [Turning worktrees off](#turning-worktrees-off).
 
+**Worktree setup** (`worktreeSetup`, operator-only): seeds a fresh worktree before its child session exists, so tools that depend on ignored local state (Serena's project config, `node_modules`) start working instead of silently degraded. It is read from the GLOBAL `subagents.json` only; a project file cannot set it, because it selects commands that run with host permissions in every new copy.
+
+```json
+{
+  "worktreeSetup": {
+    "projects": [{
+      "root": "/abs/project",
+      "serena": "tracked",
+      "dependencies": "npm-ci-offline",
+      "probes": ["src/file.ts"]
+    }]
+  }
+}
+```
+
+`serena`: `tracked` requires `.serena/project.yml` in the checkout (commit it); `copy` copies `project.yml` and Markdown memories from the source checkout, never caches, local overrides or backups. `dependencies`: `none`, or `npm-ci-offline` for a fixed `npm ci --offline --ignore-scripts --include=dev --no-audit --no-fund` in the fresh tree. `probes` are relative files the child's Serena must outline before its first prompt; the readiness half needs the local pi-serena-tools patch. Setup failure discards the worktree and fails the dispatch; it never falls back to the main checkout.
+
 **Report usage to session** (`reportUsage`, default `false`): whether subagent spend is added to *this* session's own totals. Subagents run in their own pi sessions, so by default pi's footer, statusline and `/cost` count only what the main model spent — a session that delegated most of its work reads as nearly free. Turn it on and each `Agent` / `get_subagent_result` / `steer_subagent` result carries the spend accumulated since the last one, which pi folds into `getSessionStats()`; `/cost` attributes it to the **Tools/summaries** bucket. Toggle via `/agents → Settings → Report usage to session`; applied live.
 
 Three things worth knowing about the numbers. Every token component is reported, `cacheRead` included — the cached prefix genuinely is re-read and re-billed on every call, and pi counts it the same way for the session's own messages, so withholding it would make a subagent's rows count differently from every other row in one total. (The extension's *own* token displays still leave it out, which is a different question: there it inflates a reading of how much work was done.) Cost is pi's own per-message figure, priced from the model's listed rates; a model pi has no rates for contributes zero rather than an estimate. And the context-window percentage is untouched: pi derives it from assistant messages alone, so a delegating session's context doesn't appear to fill up faster. Agents that finish in the background have no tool result of their own to ride on, so their spend is carried by the next one you make — the footer catches up on the following call, not the moment they finish.

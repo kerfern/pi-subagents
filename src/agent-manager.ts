@@ -57,7 +57,8 @@ import type {
 } from "./types.js";
 import { addUsage, type LifetimeUsage, type MessageUsageDelta } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
-import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
+import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, removeWorktree, } from "./worktree.js";
+import { loadWorktreeSetup, prepareWorktree, worktreeSetupFor } from "./worktree-setup.js";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -1493,6 +1494,7 @@ export class AgentManager {
         ? options.isolation
         : getAgentConfig(type)?.isolation ?? options.isolation;
     let worktreeCwd: string | undefined;
+    let serenaProbes: string[] | undefined;
     if (isolation === "worktree" && isWorktreeIsolationEnabled()) {
       // A stop that landed during startup (before this await) must not create
       // a worktree at all: nothing would ever clean it up.
@@ -1533,6 +1535,35 @@ export class AgentManager {
         record.worktreeResult = await cleanupWorktree(pi, baseCwd, wt, options.description);
         this.drainQueue();
         return;
+      }
+
+      // Seed the fresh copy before the child session exists. Operator-only
+      // config: a project file cannot select what runs here. Failure discards
+      // the worktree and fails the dispatch; it never runs unisolated.
+      try {
+        const setupProject = worktreeSetupFor(loadWorktreeSetup(baseCwd), wt.sourceRoot);
+        if (setupProject) {
+          if (worktreeCwd !== wt.path) {
+            throw new Error(
+              `worktree setup does not support a subdirectory-scoped cwd (${worktreeCwd}); ` +
+                `the Serena project root would not be the worktree root ${wt.path}`,
+            );
+          }
+          await prepareWorktree({
+            sourceRoot: wt.sourceRoot,
+            worktreeRoot: wt.path,
+            project: setupProject,
+            ...(record.abortController ? { signal: record.abortController.signal } : {}),
+          });
+          if (setupProject.serena && setupProject.probes.length > 0) serenaProbes = setupProject.probes;
+        }
+      } catch (err) {
+        record.worktree = undefined;
+        await removeWorktree(pi, baseCwd, wt.path);
+        this.chargePool(record.chargedPool, -1);
+        throw new Error(
+          `Worktree setup failed for ${wt.path}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
@@ -1584,6 +1615,7 @@ export class AgentManager {
       // Set iff a worktree was created (see above) — names the directory the
       // copy came from, so the prompt can tell the agent not to work there.
       worktreeBase: worktreeCwd ? baseCwd : undefined,
+      ...(serenaProbes ? { serenaReadiness: { probes: serenaProbes } } : {}),
       configCwd: options.configCwd ?? (customCwd !== undefined ? ctx.cwd : undefined),
       signal: record.abortController!.signal,
       childConfirmation: this.childConfirmations.forChild(

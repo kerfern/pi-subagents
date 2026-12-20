@@ -23,6 +23,8 @@ export interface WorktreeInfo {
   branch: string;
   /** Commit SHA that the worktree was created from. */
   baseSha: string;
+  /** Real path of the source repository root the copy was made from. */
+  sourceRoot: string;
   /**
    * Where the agent should work inside the worktree: the equivalent of the
    * cwd the worktree was created from. Equals `path` when that cwd was the
@@ -90,6 +92,7 @@ export async function createWorktree(
   // Verify we're in a git repo with at least one commit (HEAD must exist)
   let baseSha: string;
   let subdir: string;
+  let sourceRoot: string;
   try {
     await git(pi, cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
     baseSha = await git(pi, cwd, ["rev-parse", "HEAD"], 5000);
@@ -98,7 +101,8 @@ export async function createWorktree(
     // silently widen to the whole repo. realpath both sides — git emits
     // resolved paths while cwd may arrive through a symlink (macOS /tmp).
     const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
-    subdir = relative(realpathSync(topLevel), realpathSync(cwd));
+    sourceRoot = realpathSync(topLevel);
+    subdir = relative(sourceRoot, realpathSync(cwd));
   } catch {
     return undefined;
   }
@@ -110,7 +114,13 @@ export async function createWorktree(
   try {
     // Create detached worktree at HEAD
     await git(pi, cwd, ["worktree", "add", "--detach", worktreePath, "HEAD"], 30000);
-    return { path: worktreePath, branch, baseSha, workPath: subdir ? join(worktreePath, subdir) : worktreePath };
+    return {
+      path: worktreePath,
+      branch,
+      baseSha,
+      sourceRoot,
+      workPath: subdir ? join(worktreePath, subdir) : worktreePath,
+    };
   } catch {
     // If worktree creation fails, return undefined (agent runs in normal cwd)
     return undefined;
@@ -125,7 +135,7 @@ export async function createWorktree(
 export async function cleanupWorktree(
   pi: ExtensionAPI,
   cwd: string,
-  worktree: WorktreeInfo,
+  worktree: Pick<WorktreeInfo, "path" | "branch" | "baseSha">,
   agentDescription: string,
 ): Promise<WorktreeCleanupResult> {
   if (!existsSync(worktree.path)) {
@@ -202,7 +212,7 @@ export async function cleanupWorktree(
 /**
  * Force-remove a worktree.
  */
-async function removeWorktree(pi: ExtensionAPI, cwd: string, worktreePath: string): Promise<void> {
+export async function removeWorktree(pi: ExtensionAPI, cwd: string, worktreePath: string): Promise<void> {
   try {
     await git(pi, cwd, ["worktree", "remove", "--force", worktreePath], 10000);
   } catch {
