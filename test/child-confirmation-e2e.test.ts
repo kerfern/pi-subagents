@@ -11,7 +11,7 @@
  *
  * What this covers is the NONVISUAL contract: routing, attribution, the
  * approval path, FIFO ordering and every denial path. It does NOT replace the
- * real-TUI operator acceptance (docs/guarded-approval-bridge-tui-acceptance.md):
+ * real-TUI operator acceptance (docs/archive/handovers/guarded-approval-bridge-tui-acceptance.md):
  * native rendering, key input and dialog teardown at reload are not observable
  * here and stay a TUI-only check.
  */

@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript 6 / ES2022, Node.js, Pi SDK peer API verified against installed version, Vitest 4, Biome 2. No new dependency or overlapping orchestration extension.
 
-**Spec:** `~/.pi/agent/docs/pi-cache-aware-orchestration-handover.md`
+**Spec:** `~/.pi/agent/docs/archive/pi-cache-aware-orchestration-handover.md`
 
 ## Global Constraints
 

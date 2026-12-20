@@ -1,5 +1,8 @@
 # Guarded Approval Bridge — TUI Operator Acceptance (standalone session brief)
 
+> **Archived snapshot (2026-12-20):** One-time operator acceptance brief; all ten
+> scenarios were observed on 2026-10-20. Historical record, not current instructions.
+
 **Audience:** a coding agent with a real terminal, running as the operator's hands.
 **Repo:** `~/Projects/pi-subagents`, branch `main`.
 **Baseline commit:** `f1a79fe` (this document) — the bridge itself is `3a964dd`.
@@ -21,7 +24,7 @@ Implementation map (read these before you start; they are the contract):
 | `src/agent-runner.ts` | Starts a per-run lease (`beginRun`) and binds the child session's extensions with the **facade** as `uiContext` (`:1064`-`:1073`), so a child's `ctx.ui.confirm` is intercepted. |
 | `src/agent-manager.ts` | Hands every child run a `ChildConfirmationBinding` (`this.childConfirmations.forChild(id, alias)`, `:1011`). The default manager is **headless** (`:479`). |
 | `src/index.ts` | Creates the bridge **only** for the owning root activation and resolves the genuine root context there (`:614`). Child activations cannot promote their own UI. |
-| `docs/guarded-approval-bridge-handoff.md` | The architecture handoff: contract, invariants, guard boundaries. Read it too. |
+| `docs/archive/handovers/guarded-approval-bridge-handoff.md` | The architecture handoff: contract, invariants, guard boundaries. Read it too. |
 | `docs/rpc.md` | The public description of the broker's rules. |
 | `test/child-confirmation*.test.ts`, `test/rpc-lifecycle-gating.test.ts` | The offline contract tests (33 tests across 4 files). |
 
@@ -206,7 +209,7 @@ Sharp edges to watch during acceptance, because the tests cannot see them:
    rtk git status --short --branch
    ```
 6. Commit with a message that states the defect, the fix and the regression test. Commits are expected here; **say so explicitly in your report**, and never force-push or rewrite published history.
-7. Update `docs/guarded-approval-bridge-handoff.md` (state, verification, remaining actions) and the CHANGELOG.
+7. Update `docs/archive/handovers/guarded-approval-bridge-handoff.md` (state, verification, remaining actions) and the CHANGELOG.
 
 ## 7. Boundaries that hold in this session
 

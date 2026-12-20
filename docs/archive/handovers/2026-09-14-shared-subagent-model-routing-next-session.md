@@ -1,5 +1,10 @@
 # Next Session Handover: Shared Subagent Model Routing
 
+> **Archived snapshot (2026-12-20):** Historical next-session handover.
+> Session-wide subagent routing now lives in `src/model-routing.ts`; the
+> detailed plan remains in `docs/plans/`. Not current instructions.
+
+
 **Date:** 2026-09-14  
 **Phase:** Approved design; implementation not started
 

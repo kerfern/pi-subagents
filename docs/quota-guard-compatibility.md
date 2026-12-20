@@ -199,7 +199,7 @@ recorded above; re-certify against the current API before relying on it.
 
 Historically, on **2026-10-09**, those same routes answered **404** and guarded dispatch refused as
 `unsupported`. That record is kept below, dated, because it no longer describes the API
-([original probe evidence](./quota-guard-commandcode-unsupported.md), superseded). The 2026-10-09 probe: 
+([original probe evidence](./archive/quota-guard-commandcode-unsupported.md), superseded). The 2026-10-09 probe:
 
 | Route | Status (2026-10-09) |
 | --- | --- |

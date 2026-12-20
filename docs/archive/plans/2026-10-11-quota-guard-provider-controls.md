@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, Vitest, Node.js `node:test`, existing pi-harness runtime hook; no new dependencies.
 
-**Spec:** `docs/specs/2026-10-11-quota-guard-provider-controls-design.md`
+**Spec:** `docs/archive/specs/2026-10-11-quota-guard-provider-controls-design.md`
 
 ## Global Constraints
 
@@ -125,7 +125,7 @@
 
 **Files:**
 - Modify: `docs/quota-guard-compatibility.md`.
-- Modify: `docs/quota-guard-commandcode-unsupported.md` only if its current behavior wording needs to reflect explicit OFF/unguarded mode.
+- Modify: `docs/archive/quota-guard-commandcode-unsupported.md` only if its current behavior wording needs to reflect explicit OFF/unguarded mode.
 
 - Document provider setting precedence and exact JSON example: Codex ON, CommandCode OFF, with reserve units `codex.primary_window: 3` and `codex.secondary_window: 3`.
 - Document that OFF intentionally permits unguarded dispatch; manual pause still applies; CommandCode ON still refuses until live scoped quota certification succeeds.
